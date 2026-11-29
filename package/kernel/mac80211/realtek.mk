@@ -9,7 +9,7 @@ PKG_DRIVERS += \
 	rtw88-8723du rtw89 rtw89-pci rtw89-usb rtw89-8851b rtw89-8851be rtw89-8851bu \
 	rtw89-8852a rtw89-8852ae rtw89-8852au rtw89-8852b-common rtw89-8852b \
 	rtw89-8852be rtw89-8852bu rtw89-8852c rtw89-8852ce rtw89-8852cu rtw89-8922a \
-	rtw89-8922ae rtw89-8922au
+	rtw89-8922ae rtw89-8922au rtw89-8192xb rtw89-8192xbe
 
 config-$(call config_package,rtlwifi) += RTL_CARDS RTLWIFI
 config-$(call config_package,rtlwifi-pci) += RTLWIFI_PCI
@@ -83,6 +83,8 @@ config-$(call config_package,rtw89-8852cu) += RTW89_8852CU
 config-$(call config_package,rtw89-8922a) += RTW89_8922A
 config-$(call config_package,rtw89-8922ae) += RTW89_8922AE
 config-$(call config_package,rtw89-8922au) += RTW89_8922AU
+config-$(call config_package,rtw89-8192xb) += RTW89_8192XB
+config-$(call config_package,rtw89-8192xbe) += RTW89_8192XBE
 config-$(CONFIG_PACKAGE_RTW89_DEBUG) += RTW89_DEBUG
 config-$(CONFIG_PACKAGE_RTW89_DEBUGFS) += RTW89_DEBUGFS
 config-$(CONFIG_PACKAGE_RTW89_DEBUGMSG) += RTW89_DEBUGMSG
@@ -647,7 +649,7 @@ endef
 define KernelPackage/rtw89-8852ce
   $(call KernelPackage/mac80211/Default)
   TITLE:=Realtek RTL8852CE support
-  DEPENDS+= +kmod-rtw89-pci +kmod-rtw89-8852c
+  DEPENDS+= +kmod-rtw89-pci +kmod-rtw89-8852c +rtl8852ce-ap-firmware
   FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/realtek/rtw89/rtw89_8852ce.ko
   AUTOLOAD:=$(call AutoProbe,rtw89_8852ce)
 endef
@@ -667,6 +669,29 @@ define KernelPackage/rtw89-8922a
   FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/realtek/rtw89/rtw89_8922a.ko
   AUTOLOAD:=$(call AutoProbe,rtw89_8922a)
   HIDDEN:=1
+endef
+
+define KernelPackage/rtw89-8192xb
+  $(call KernelPackage/mac80211/Default)
+  TITLE:=Realtek RTL8192XB chip support
+  DEPENDS+= +kmod-rtw89
+  FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/realtek/rtw89/rtw89_8192xb.ko
+  AUTOLOAD:=$(call AutoProbe,rtw89_8192xb)
+  HIDDEN:=1
+endef
+
+define KernelPackage/rtw89-8192xbe
+  $(call KernelPackage/mac80211/Default)
+  TITLE:=Realtek RTL8192XBE support
+  DEPENDS+= +kmod-rtw89-pci +kmod-rtw89-8192xb +rtl8192xbe-ap-firmware
+  FILES:= \
+	$(PKG_BUILD_DIR)/drivers/net/wireless/realtek/rtw89/rtw89_8192xbe.ko
+  AUTOLOAD:=$(call AutoProbe,rtw89_8192xbe)
+endef
+
+define KernelPackage/rtw89-8192xbe/description
+  Wi-Fi 6 2.4GHz PCIe access point chip. It runs access point firmware only,
+  which is provided by the rtl8192xbe-ap-firmware package.
 endef
 
 define KernelPackage/rtw89-8922ae

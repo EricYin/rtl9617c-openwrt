@@ -1,0 +1,99 @@
+diff --git a/interface-event.c b/interface-event.c
+index 00e1b9b..95bc25e 100644
+--- a/interface-event.c
++++ b/interface-event.c
+@@ -75,6 +75,8 @@ run_cmd(const char *ifname, const char *device, enum interface_event event,
+ 			setenv("IFUPDATE_PREFIXES", "1", 1);
+ 		if (updated & IUF_DATA)
+ 			setenv("IFUPDATE_DATA", "1", 1);
++		if (updated & IUF_TOPOLOGY)
++			setenv("IFUPDATE_TOPOLOGY", "1", 1);
+ 	}
+ 
+ 	argv[0] = hotplug_cmd_path;
+@@ -88,19 +90,22 @@ static void
+ call_hotplug(void)
+ {
+ 	const char *device = NULL;
++	enum interface_update_flags updated;
+ 	if (stopped || list_empty(&pending))
+ 		return;
+ 
+ 	current = list_first_entry(&pending, struct interface, hotplug_list);
+ 	current_ev = current->hotplug_ev;
+ 	list_del_init(&current->hotplug_list);
++	updated = current->hotplug_updated;
++	current->hotplug_updated = 0;
+ 
+ 	if ((current_ev == IFEV_UP || current_ev == IFEV_UPDATE) && current->l3_dev.dev)
+ 		device = current->l3_dev.dev->ifname;
+ 
+ 	D(SYSTEM, "Call hotplug handler for interface '%s', event '%s' (%s)",
+ 	current->name, eventnames[current_ev], device ? device : "none");
+-	run_cmd(current->name, device, current_ev, current->updated);
++	run_cmd(current->name, device, current_ev, updated);
+ }
+ 
+ static void
+@@ -150,6 +155,12 @@ interface_queue_event(struct interface *iface, enum interface_event ev)
+ 	if (ev == IFEV_LINK_UP)
+ 		return;
+ 
++	/* Preserve all causes while hotplug serializes/coalesces notifications. */
++	if (ev == IFEV_UP || ev == IFEV_UPDATE)
++		iface->hotplug_updated |= iface->updated;
++	else
++		iface->hotplug_updated = 0;
++
+ 	if (current == iface) {
+ 		/* an event for iface is being processed */
+ 		if (!list_empty(&iface->hotplug_list)) {
+diff --git a/interface.c b/interface.c
+index 0f92b99..0b51e7d 100644
+--- a/interface.c
++++ b/interface.c
+@@ -531,6 +531,11 @@ interface_main_dev_cb(struct device_user *dep, enum device_event ev)
+ 	case DEV_EVENT_TOPO_CHANGE:
+ 		if (iface->renew)
+ 			interface_proto_event(iface->proto, PROTO_CMD_RENEW, false);
++		if (iface->state == IFS_UP) {
++			iface->updated |= IUF_TOPOLOGY;
++			interface_event(iface, IFEV_UPDATE);
++			iface->updated &= ~IUF_TOPOLOGY;
++		}
+ 		return;
+ 	default:
+ 		break;
+diff --git a/interface.h b/interface.h
+index d3998dd..9a98ff7 100644
+--- a/interface.h
++++ b/interface.h
+@@ -56,6 +56,7 @@ enum interface_update_flags {
+ 	IUF_ROUTE	= (1 << 1),
+ 	IUF_PREFIX	= (1 << 2),
+ 	IUF_DATA	= (1 << 3),
++	IUF_TOPOLOGY	= (1 << 4),
+ };
+ 
+ struct interface_error {
+@@ -105,6 +106,7 @@ struct interface {
+ 	struct vlist_node node;
+ 	struct list_head hotplug_list;
+ 	enum interface_event hotplug_ev;
++	enum interface_update_flags hotplug_updated;
+ 
+ 	const char *name;
+ 	const char *device;
+diff --git a/ubus.c b/ubus.c
+index da0742d..50de74c 100644
+--- a/ubus.c
++++ b/ubus.c
+@@ -867,6 +867,8 @@ netifd_dump_status(struct interface *iface)
+ 				blobmsg_add_string(&b, NULL, "prefixes");
+ 			if (iface->updated & IUF_DATA)
+ 				blobmsg_add_string(&b, NULL, "data");
++			if (iface->updated & IUF_TOPOLOGY)
++				blobmsg_add_string(&b, NULL, "topology");
+ 
+ 			blobmsg_close_array(&b, a);
+ 		}

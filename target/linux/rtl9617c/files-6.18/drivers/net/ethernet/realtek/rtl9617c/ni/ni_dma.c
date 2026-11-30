@@ -11,6 +11,7 @@
 #include <linux/unaligned.h>
 
 #include "ni.h"
+#include "rtl9617c-wifi-format.h"
 
 #define DMA_CTRL			0x000
 #define DMA_CTRL_ENABLE			BIT(0)
@@ -812,9 +813,12 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 		ss_mask |= BIT(dma->rings[i].vp);
 	}
 
-	/* Route all VPs through ACE Pattern 1 and enable global ACE mirror. */
+	/*
+	 * Route all ARM VPs through ACE Pattern 1 and enable global ACE mirror.
+	 * Keep Pattern 0 non-snooping (0) for PE0-owned Wi-Fi uplink VPs 9/10.
+	 */
 	writel(DMA_AXI_USER_SELECT_ALL_PAT1, base + DMA_AXI_USER_SELECT);
-	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN0);
+	writel(0, base + DMA_AXI_USER_PATTERN0);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN1);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN2);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN3);
@@ -1242,4 +1246,114 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	writel(ring->head, rtl_ni_dma_vp(dma, ring) + DMA_VP_WRITE);
 	writel(DMA_VP_MISC_IRQ_TX, rtl_ni_dma_vp(dma, ring) + DMA_VP_MISC_IRQ);
 	return 0;
+}
+
+int rtl_ni_dma_wifi_xmit(struct rtl_ni_dma *dma, struct sk_buff *skb,
+			 unsigned int id)
+{
+	struct rtl_ni_dma_ring *ring = &dma->rings[0];
+	unsigned int len = max(skb->len, DMA_MIN_FRAME);
+	unsigned int offset;
+	unsigned long flags;
+	void *buf;
+
+	if (!id || id > RTL_NI_WIFI_IDS || skb->len < ETH_HLEN ||
+	    len > RTL_NI_DMA_BUF_SIZE)
+		return -EINVAL;
+	if (skb_is_gso(skb) || skb_vlan_tag_present(skb) ||
+	    skb->ip_summed == CHECKSUM_PARTIAL)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	rtl_ni_dma_ring_reclaim(dma, ring);
+	if (!rtl_ni_dma_ring_avail(ring, 1)) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		return -ENOSPC;
+	}
+
+	offset = ring->head * RTL_NI_DMA_BUF_SIZE;
+	buf = ring->bufs + offset;
+	if (skb_copy_bits(skb, 0, buf, skb->len)) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		return -EFAULT;
+	}
+	if (unlikely(len > skb->len))
+		memset(buf + skb->len, 0, len - skb->len);
+
+	ring->slots[ring->head].skb = NULL;
+	ring->slots[ring->head].map_type = RTL_NI_TX_MAP_NONE;
+	ring->desc[ring->head].addr = cpu_to_le32(lower_32_bits(ring->bufs_dma +
+								offset));
+	ring->desc[ring->head].ctrl = cpu_to_le32(rtl_wifi_lookup_control(id, len));
+	ring->idle_drain_armed = false;
+	dma_wmb();
+	ring->head = (ring->head + 1) & RTL_NI_DMA_MASK;
+	writel(ring->head, rtl_ni_dma_vp(dma, ring) + DMA_VP_WRITE);
+	writel(DMA_VP_MISC_IRQ_TX, rtl_ni_dma_vp(dma, ring) + DMA_VP_MISC_IRQ);
+	spin_unlock_irqrestore(&ring->lock, flags);
+
+	dev_consume_skb_any(skb);
+	return 0;
+}
+
+int rtl_ni_dma_vp_drain_wait(struct rtl_ni_dma *dma)
+{
+	struct rtl_ni_dma_ring *ring = &dma->rings[0];
+	unsigned int target;
+	unsigned long flags;
+	u32 hw;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	target = ring->head;
+	spin_unlock_irqrestore(&ring->lock, flags);
+
+	return readl_poll_timeout_atomic(rtl_ni_dma_vp(dma, ring) + DMA_VP_READ,
+					 hw,
+					 (hw & RTL_NI_DMA_MASK) == target,
+					 1, 100000);
+}
+
+u32 rtl_ni_dma_wifi_vp_reg_read(struct rtl9617c_ni *ni, unsigned int vp)
+{
+	return readl(ni->dma.base + DMA_VP(vp) + DMA_VP_READ) & GENMASK(15, 0);
+}
+
+int rtl_ni_dma_wifi_vp_start(struct rtl_ni_dma *dma, unsigned int vp,
+			     dma_addr_t uplink_dma, unsigned int order,
+			     void __iomem **vp_regs)
+{
+	void __iomem *base = dma->base;
+	void __iomem *reg = base + DMA_VP(vp);
+	u32 val;
+	int ret;
+
+	writel(0, reg + DMA_VP_ENABLE);
+	writel(0, reg + DMA_VP_IRQ_ENABLE);
+	writel(DMA_VP_BASE_HIGH_INIT, reg + DMA_VP_BASE_HIGH);
+	writel(lower_32_bits(uplink_dma) | order, reg + DMA_VP_BASE_LOW);
+	writel(DMA_VP_BASE_ACCESS_BUSY | DMA_VP_BASE_ACCESS_WRITE,
+	       reg + DMA_VP_BASE_ACCESS);
+	ret = readl_poll_timeout_atomic(reg + DMA_VP_BASE_ACCESS, val,
+					!(val & DMA_VP_BASE_ACCESS_BUSY), 1,
+					100000);
+	if (ret)
+		return ret;
+	writel(0, reg + DMA_VP_HEADER_A);
+	val = readl(base + DMA_AXI_USER_SELECT);
+	val &= ~DMA_AXI_USER_SEL_MASK(vp);
+	writel(val, base + DMA_AXI_USER_SELECT);
+	writel(DMA_VP_ENABLE_EN, reg + DMA_VP_ENABLE);
+	*vp_regs = reg;
+	return 0;
+}
+
+void rtl_ni_dma_wifi_vp_stop(struct rtl_ni_dma *dma, unsigned int vp)
+{
+	void __iomem *base = dma->base;
+	u32 val;
+
+	writel(0, base + DMA_VP(vp) + DMA_VP_ENABLE);
+	val = readl(base + DMA_AXI_USER_SELECT);
+	val = (val & ~DMA_AXI_USER_SEL_MASK(vp)) | DMA_AXI_USER_SEL_PAT1(vp);
+	writel(val, base + DMA_AXI_USER_SELECT);
 }

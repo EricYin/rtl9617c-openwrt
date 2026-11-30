@@ -222,8 +222,9 @@ static int l2fe_arb_non_known_map_set(struct rtl9617c_ni *ni, u8 unkwn_idx,
 }
 
 /* Deterministic L2TE pkt_type slot (0..14; slot 15 is OEM unlimited default):
- * map 5 LAN ports {0,1,2,3,4,6} -> up to 3 flood types using shared or per-port slots.
- * Ports 0..3 & 6 (5 physical ports) x 3 flood types (UUC, UMC, BC) = 15 slots (0..14)!
+ * 15 slots = 5 ports x 3 flood types (UUC, UMC, BC).
+ * - Boards with XGE6 (e.g. PT1500-H10: ports 1,2,3,6): map {0,1,2,3,6}
+ * - Boards without XGE6 (e.g. TYFZA1: ports 0,1,2,4 / 4GE: 0..3): map {0..4}
  */
 static int l2_port_to_unkwn_idx(unsigned int port)
 {
@@ -234,10 +235,12 @@ static int l2_port_to_unkwn_idx(unsigned int port)
 	return -EINVAL;
 }
 
-static int l2_storm_slot_id(unsigned int port, unsigned int fwd_type)
+static int l2_storm_slot_id(struct rtl9617c_ni *ni, unsigned int port,
+			    unsigned int fwd_type)
 {
-	/* Assign 0..14 cleanly for ports {1,2,3,6} + {0} (PT1500 uses 1,2,3,6) */
-	static const s8 pslot[7] = { 4, 0, 1, 2, -1, -1, 3 };
+	static const s8 pslot_p6[7] = { 4, 0, 1, 2, -1, -1, 3 };
+	static const s8 pslot_ge[7] = { 0, 1, 2, 3, 4, -1, -1 };
+	const s8 *pslot = ni->ports[RTL_NI_PORT_P6] ? pslot_p6 : pslot_ge;
 
 	if (port > 6 || pslot[port] < 0 || fwd_type < 1 || fwd_type > 3)
 		return -EINVAL;
@@ -369,7 +372,7 @@ static ssize_t storm_write(struct file *file, const char __user *ubuf,
 		}
 		ftype = parse_fwd_type(t_type);
 		uidx = l2_port_to_unkwn_idx(port);
-		slot = l2_storm_slot_id(port, (unsigned int)ftype);
+		slot = l2_storm_slot_id(ni, port, (unsigned int)ftype);
 		if (ftype < 0 || uidx < 0 || slot < 0) {
 			ret = -EINVAL;
 			goto out;
@@ -539,7 +542,7 @@ static ssize_t storm_write(struct file *file, const char __user *ubuf,
 			if (uidx < 0)
 				continue;
 			for (f = 1; f <= 3; f++) {
-				int slot = l2_storm_slot_id(port, f);
+				int slot = l2_storm_slot_id(ni, port, f);
 
 				if (slot >= 0 && l2sec.l2_storm[port][f].enabled) {
 					l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)f, 15u);
@@ -1282,8 +1285,14 @@ static const struct file_operations rtl_l2sec_cls_fops = {
 static int pfc_show(struct seq_file *s, void *unused)
 {
 	struct rtl9617c_ni *ni = s->private;
-	u32 reg = rtl_ni_read(ni, NI_XGE6_FC_CFG);
+	u32 reg;
 
+	if (!ni->ports[RTL_NI_PORT_P6]) {
+		seq_puts(s, "xge6_pfc: unsupported\n");
+		return 0;
+	}
+
+	reg = rtl_ni_read(ni, NI_XGE6_FC_CFG);
 	seq_printf(s, "xge6_pfc: qbb_tx=%u qbb_rx=%u pause_tx=%u pause_rx=%u raw=0x%08x\n",
 		   !!(reg & NI_XGE6_FC_QBB_TX_EN),
 		   !!(reg & NI_XGE6_FC_QBB_RX_EN),
@@ -1301,6 +1310,9 @@ static ssize_t pfc_write(struct file *file, const char __user *ubuf,
 	char *p, *tok;
 	bool qbb_tx = false, qbb_rx = false;
 	bool set_qbb = false;
+
+	if (!ni->ports[RTL_NI_PORT_P6])
+		return -EOPNOTSUPP;
 
 	if (count == 0 || count >= sizeof(buf))
 		return -EINVAL;

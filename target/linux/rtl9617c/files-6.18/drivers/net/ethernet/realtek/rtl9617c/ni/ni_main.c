@@ -785,10 +785,8 @@ static int rtl_ni_probe(struct platform_device *pdev)
 	ni->qm.num_rxq = irq_cnt;
 
 	ret = rtl_ni_base_mac(ni);
-	if (ret) {
-		dev_err(dev, "rtl_ni_base_mac failed: %d\n", ret);
-		return ret;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "rtl_ni_base_mac failed\n");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret) {
@@ -806,6 +804,8 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "alloc_netdev_dummy failed\n");
 		return -ENOMEM;
 	}
+	ni->napi_dev->gro_flush_timeout = 100000;
+	ni->napi_dev->napi_defer_hard_irqs = 2;
 	for (c = 0; c < ni->qm.num_rxq; c++) {
 		struct rtl_ni_rxq *rxq = &ni->qm.rxq[c];
 
@@ -888,6 +888,11 @@ static int rtl_ni_probe(struct platform_device *pdev)
 
 	rtl_ni_mib_init(ni);
 	rtl_ni_qm_register_ni(ni);
+	if (IS_REACHABLE(CONFIG_RTL9617C_WIFI)) {
+		ret = rtl_wifi_start(dev);
+		if (ret)
+			dev_warn(dev, "NI Wi-Fi notifier unavailable: %d\n", ret);
+	}
 
 	dev_info(dev, "rtl_ni_probe succeeded (rxq=%u, txq=%u)\n",
 		 ni->qm.num_rxq, ni->dma.num_rings);
@@ -926,6 +931,8 @@ static void rtl_ni_remove(struct platform_device *pdev)
 {
 	struct rtl9617c_ni *ni = platform_get_drvdata(pdev);
 
+	if (IS_REACHABLE(CONFIG_RTL9617C_WIFI))
+		rtl_wifi_stop();
 	rtl_ni_qm_unregister_ni(ni);
 	rtl_ni_mib_exit(ni);
 	rtl_ni_ports_unregister(ni);

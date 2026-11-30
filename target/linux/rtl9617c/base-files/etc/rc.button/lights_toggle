@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Toggle panel LEDs stealth mode on boards with a physical LED button (e.g. TYFZA1).
+
+[ "$ACTION" = "released" ] || exit 0
+
+STATE_FILE="/var/run/rtl9617c_leds_off"
+
+if [ -f "$STATE_FILE" ]; then
+	rm -f "$STATE_FILE"
+	[ -w /sys/class/leds/LED_PWR_G/brightness ] && printf '1\n' > /sys/class/leds/LED_PWR_G/brightness
+	if [ -w /sys/class/leds/LED_USB1/trigger ]; then
+		printf 'usbport\n' > /sys/class/leds/LED_USB1/trigger 2>/dev/null || true
+	fi
+	[ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1 || true
+	[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds start >/dev/null 2>&1 || true
+else
+	touch "$STATE_FILE"
+	[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds stop >/dev/null 2>&1 || true
+	for led in /sys/class/leds/*; do
+		[ -d "$led" ] || continue
+		[ -w "$led/trigger" ] && printf 'none\n' > "$led/trigger" 2>/dev/null || true
+		[ -w "$led/brightness" ] && printf '0\n' > "$led/brightness" 2>/dev/null || true
+	done
+fi
+
+exit 0

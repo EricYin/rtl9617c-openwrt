@@ -10,10 +10,12 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/rcupdate.h>
+#include <linux/rtl9617c-qm-layout.h>
 #include <linux/unaligned.h>
 #include <net/page_pool/helpers.h>
 
 #include "ni.h"
+#include "rtl9617c-wifi-format.h"
 
 static bool rtl_ni_rx_zerocopy = true;
 module_param_named(rx_zerocopy, rtl_ni_rx_zerocopy, bool, 0644);
@@ -132,8 +134,11 @@ int rtl_ni_qm_rss_apply(struct rtl9617c_ni *ni)
 #define QM_LAN_DQ_SRAM_BASE		0x80000000U
 #define QM_LAN_DQ_SRAM_BUFS		244U
 #define QM_LAN_DQ_SRAM_BID_BASE		4352U
-#define QM_LAN_DQ_DDR_BUFS		10588U
-#define QM_LAN_DQ_DDR_BID_BASE		5796U
+#define QM_LAN_DQ_DDR_BUFS		10540U
+#define QM_LAN_DQ_DDR_BID_BASE		5844U
+#define QM_LAN_DQ_DDR_BUFS_WIFI		9292U
+#define QM_LAN_DQ_DDR_BID_BASE_WIFI	7092U
+#define QM_WIFI_CREDIT_PROFILE		1U
 #define QM_EQ_CFG2_HEAD_DEFAULT		FIELD_PREP(RTL_QM_EQ_CFG2_REFILL_THS, 0xff)
 #define QM_EQ_CFG2_BUFSZ_512		3U
 #define QM_EQ_CFG2_BUFSZ_2048		5U
@@ -176,6 +181,8 @@ int rtl_ni_qm_rss_apply(struct rtl9617c_ni *ni)
 #define QM_PE_RX_EQ_BUFS		256U
 #define QM_PE_RX_TOTAL_BUFS		(2U * QM_PE_RX_EQ_BUFS)
 #define QM_PE_RX_POOL_BYTES		(QM_PE_RX_TOTAL_BUFS * RTL_NI_QM_BUF_SIZE)
+#define QM_PE_RX_RING_BYTES		1024U
+#define QM_PE_RX_RING_MASK		(QM_PE_RX_RING_BYTES - 1U)
 #define QM_PE_RX_HEADROOM		32U	/* 2 x 16B: room for 16B DMA_LSO hdr */
 
 static DEFINE_MUTEX(rtl_ni_pe_qm_lock);
@@ -184,6 +191,20 @@ static struct rtl9617c_ni *g_rtl_ni_qm;
 static const struct rtl_ni_rxq_cfg rtl_ni_pe_rx_cfgs[QM_PE_RX_CORES] = {
 	{ .eq0 = 3,  .eq1 = 13, .bid_base = 3072 },
 	{ .eq0 = 14, .eq1 = 15, .bid_base = 3584 },
+};
+
+struct rtl_ni_wifi_rx_cfg {
+	u8 cpu;
+	u8 eq;
+	u8 eq_prof;
+	u8 voq_prof;
+	u16 bid_base;
+	u16 eq_bufs;
+};
+
+static const struct rtl_ni_wifi_rx_cfg rtl_ni_wifi_rx_cfgs[RTL_NI_WIFI_RADIOS] = {
+	{ .cpu = 4, .eq = 3,  .eq_prof = 2, .voq_prof = 1, .bid_base = 4596, .eq_bufs = RTL_NI_WIFI_EQ_5G_BUFS },
+	{ .cpu = 5, .eq = 14, .eq_prof = 3, .voq_prof = 2, .bid_base = 3072, .eq_bufs = RTL_NI_WIFI_EQ_2G_BUFS },
 };
 #define QM_ES_CTRL_RUN(cpu_mask)	(RTL_QM_ES_TX_EN | \
 					 FIELD_PREP(RTL_QM_ES_CPUEPP_TIMER_MAX, 1) | \
@@ -292,7 +313,7 @@ static int rtl_ni_qm_pe_rx_program_locked(struct rtl9617c_ni *ni,
 		   RTL_QM_EPP64_P_INT_EN(core), 0);
 	rtl_ni_rmw(ni, RTL_QM_CPU_EPP_FIFO_CFG_PROFILE(eq_prof),
 		   RTL_QM_EPP_FIFO_CFG_MASK,
-		   FIELD_PREP(RTL_QM_EPP_FIFO_SIZE, RTL_NI_QM_RING_SIZE / 16) |
+		   FIELD_PREP(RTL_QM_EPP_FIFO_SIZE, QM_PE_RX_RING_BYTES / 16) |
 		   FIELD_PREP(RTL_QM_EPP_FIFO_TIMER_THS, 15) |
 		   FIELD_PREP(RTL_QM_EPP_FIFO_HIGH_THS, 2));
 	rtl_ni_write(ni, RTL_QM_CPU_EPP_CFG(cpu), 0);
@@ -303,9 +324,9 @@ static int rtl_ni_qm_pe_rx_program_locked(struct rtl9617c_ni *ni,
 
 		rtl_ni_write(ni, RTL_QM_CPU_EPP_FIFO0_CFG(voq_id), eq_prof);
 		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_PADDR_START(voq_id),
-			     epp_dma + i * RTL_NI_QM_RING_SIZE);
+			     epp_dma + i * QM_PE_RX_RING_BYTES);
 		wr = rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
-		     QM_RING_ADDR_MASK;
+		     QM_PE_RX_RING_MASK;
 		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id), wr);
 	}
 
@@ -398,7 +419,7 @@ int rtl9617c_ni_pe_rx_setup(unsigned int core, dma_addr_t rx_pool_dma,
 
 	if (core >= QM_PE_RX_CORES || rx_pool_size < QM_PE_RX_POOL_BYTES ||
 	    upper_32_bits(rx_pool_dma + QM_PE_RX_POOL_BYTES - 1) ||
-	    upper_32_bits(epp_ring_dma + RTL_NI_QM_RING_SIZE * RTL_NI_QM_VOQS - 1) ||
+	    upper_32_bits(epp_ring_dma + QM_PE_RX_RING_BYTES * RTL_NI_QM_VOQS - 1) ||
 	    (rx_pool_dma & ~QM_CMD_ADDR) || (epp_ring_dma & 0x7f))
 		return -EINVAL;
 
@@ -409,6 +430,11 @@ int rtl9617c_ni_pe_rx_setup(unsigned int core, dma_addr_t rx_pool_dma,
 		return -ENODEV;
 	}
 	mutex_lock(&ni->lock);
+	if (ni->wifi_radio[core].active || ni->wifi_radio[core].pool_ready) {
+		mutex_unlock(&ni->lock);
+		mutex_unlock(&rtl_ni_pe_qm_lock);
+		return -EBUSY;
+	}
 	ni->qm.pe_rx[core].pool_dma = rx_pool_dma;
 	ni->qm.pe_rx[core].pool_size = rx_pool_size;
 	ni->qm.pe_rx[core].epp_dma = epp_ring_dma;
@@ -446,6 +472,496 @@ void rtl9617c_ni_pe_rx_teardown(unsigned int core)
 	mutex_unlock(&rtl_ni_pe_qm_lock);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_pe_rx_teardown);
+
+static unsigned int rtl_ni_qm_wifi_chunk_bytes(unsigned int eq_bufs,
+					       unsigned int chunk)
+{
+	unsigned int start = chunk * RTL_NI_WIFI_EQ_CHUNK_BUFS;
+
+	if (start >= eq_bufs)
+		return 0;
+	return min_t(unsigned int, RTL_NI_WIFI_EQ_CHUNK_BUFS,
+		     eq_bufs - start) * RTL_NI_QM_BUF_SIZE;
+}
+
+static void rtl_ni_qm_wifi_radio_free_mem(struct rtl9617c_ni *ni,
+					  struct rtl_ni_wifi_radio *radio)
+{
+	unsigned int c;
+
+	if (radio->epp) {
+		dma_free_coherent(ni->dev,
+				  RTL_NI_QM_VOQS * RTL_NI_WIFI_EPP_BYTES,
+				  radio->epp, radio->epp_dma);
+		radio->epp = NULL;
+		radio->epp_dma = 0;
+	}
+	for (c = 0; c < RTL_NI_WIFI_EQ_CHUNKS; c++) {
+		size_t bytes = rtl_ni_qm_wifi_chunk_bytes(radio->eq_bufs, c);
+
+		if (!radio->eq_chunk[c] || !bytes)
+			continue;
+		dma_free_coherent(ni->dev, bytes,
+				  radio->eq_chunk[c], radio->eq_chunk_dma[c]);
+		radio->eq_chunk[c] = NULL;
+		radio->eq_chunk_dma[c] = 0;
+	}
+}
+
+static bool rtl_ni_qm_has_wifi_wfo(void)
+{
+	return of_machine_is_compatible("tianyi,tyfza1-2p5g");
+}
+
+static int rtl_ni_qm_wifi_radio_alloc_mem(struct rtl9617c_ni *ni,
+					  unsigned int slot)
+{
+	const struct rtl_ni_wifi_rx_cfg *cfg = &rtl_ni_wifi_rx_cfgs[slot];
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	unsigned int c;
+
+	if (radio->epp)
+		return 0;
+
+	radio->eq_bufs = cfg->eq_bufs;
+	for (c = 0; c < RTL_NI_WIFI_EQ_CHUNKS; c++) {
+		size_t bytes = rtl_ni_qm_wifi_chunk_bytes(radio->eq_bufs, c);
+
+		if (!bytes)
+			break;
+		radio->eq_chunk[c] = dma_alloc_coherent(ni->dev, bytes,
+							&radio->eq_chunk_dma[c],
+							GFP_KERNEL);
+		if (!radio->eq_chunk[c] ||
+		    upper_32_bits(radio->eq_chunk_dma[c] + bytes - 1) ||
+		    (radio->eq_chunk_dma[c] & ~QM_CMD_ADDR)) {
+			rtl_ni_qm_wifi_radio_free_mem(ni, radio);
+			return -ENOMEM;
+		}
+	}
+	radio->epp = dma_alloc_coherent(ni->dev,
+					RTL_NI_QM_VOQS * RTL_NI_WIFI_EPP_BYTES,
+					&radio->epp_dma, GFP_KERNEL);
+	if (!radio->epp ||
+	    upper_32_bits(radio->epp_dma +
+			  RTL_NI_QM_VOQS * RTL_NI_WIFI_EPP_BYTES - 1) ||
+	    (radio->epp_dma & 0x7f)) {
+		rtl_ni_qm_wifi_radio_free_mem(ni, radio);
+		return -ENOMEM;
+	}
+	memset(radio->epp, 0, RTL_NI_QM_VOQS * RTL_NI_WIFI_EPP_BYTES);
+
+	radio->cpu = cfg->cpu;
+	radio->eq = cfg->eq;
+	radio->eq_profile = cfg->eq_prof;
+	radio->voq_profile = cfg->voq_prof;
+	radio->bid_base = cfg->bid_base;
+	return 0;
+}
+
+static void rtl_ni_qm_wifi_radio_eq_setup(struct rtl9617c_ni *ni,
+					  unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	unsigned int cpu = radio->cpu;
+	unsigned int eq = radio->eq;
+	unsigned int eq_prof = radio->eq_profile;
+	unsigned int cfg = RTL_QM_EQ_CFG0(eq);
+
+	if (!radio->epp)
+		return;
+
+	/* Program EQ before EQ_CFG_LOAD_ALL and RMU0_RX_EN (matching CPU0..3). */
+	rtl_ni_write(ni, cfg, RTL_QM_EQ_CFG0_EN);
+	rtl_ni_write(ni, cfg + 4,
+		     FIELD_PREP(RTL_QM_EQ_CFG1_TOTAL_BUFS,
+				radio->eq_bufs) |
+		     FIELD_PREP(RTL_QM_EQ_CFG1_BID_START, radio->bid_base));
+	rtl_ni_write(ni, cfg + 8,
+		     FIELD_PREP(RTL_QM_EQ_CFG2_BUFSZ,
+				QM_EQ_CFG2_BUFSZ_2048) |
+		     RTL_QM_EQ_CFG2_CPU_EQ |
+		     FIELD_PREP(RTL_QM_EQ_CFG2_REFILL_THS, 24));
+	rtl_ni_write(ni, cfg + 12, QM_EQ_CFG_DESC);
+	rtl_ni_write(ni, cfg + 16, 2);
+
+	rtl_ni_write(ni, RTL_QM_EQ_PROFILE(eq_prof),
+		     FIELD_PREP(RTL_QM_EQ_PROF_EQP0, eq) |
+		     FIELD_PREP(RTL_QM_EQ_PROF_EQP1, 15));
+	rtl_ni_write(ni, RTL_QM_DEST_PORT_EQ_CFG(cpu), eq_prof);
+	rtl_ni_write(ni, RTL_QM_DEST_PORT_PKT_BUF_CFG(cpu),
+		     RTL_QM_PACKET_LAYOUT);
+}
+
+static int rtl_ni_qm_wifi_radio_pool_init(struct rtl9617c_ni *ni,
+					  unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	unsigned int cpu = radio->cpu;
+	unsigned int ldpid = QM_CPU_PORT + cpu;
+	unsigned int eq = radio->eq;
+	unsigned int eq_prof = radio->eq_profile;
+	unsigned int voq_prof = radio->voq_profile;
+	unsigned int push_bufs = radio->eq_bufs - 4;
+	unsigned int port_base = min_t(unsigned int, push_bufs,
+				       RTL_NI_WIFI_EQ_2G_BUFS - 4);
+	unsigned int i, voq;
+	u32 epp_dma = lower_32_bits(radio->epp_dma);
+	int ret;
+
+	if (!radio->epp)
+		return 0;
+
+	/* EQ AXI attribute stays 0 (non-ACE); EPP uses CPU attribute (0x0a008060). */
+	ret = rtl_ni_qm_attribute(ni, QM_ATTRIBUTE_CPU_ENTRY + cpu,
+				  QM_ATTRIBUTE_CPU);
+	if (ret)
+		return ret;
+
+	/* 32 KiB EPP FIFO profile & 8 VoQ rings; keep ARM P7..4 IRQ masked. */
+	rtl_ni_rmw(ni, RTL_QM_EPP64_P7_4_INT_EN,
+		   RTL_QM_EPP64_P_INT_EN(slot), 0);
+	rtl_ni_rmw(ni, RTL_QM_CPU_EPP_FIFO_CFG_PROFILE(eq_prof),
+		   RTL_QM_EPP_FIFO_CFG_MASK,
+		   FIELD_PREP(RTL_QM_EPP_FIFO_SIZE,
+			      RTL_NI_WIFI_EPP_BYTES / 16) |
+		   FIELD_PREP(RTL_QM_EPP_FIFO_TIMER_THS, 15) |
+		   FIELD_PREP(RTL_QM_EPP_FIFO_HIGH_THS, 2));
+	rtl_ni_write(ni, RTL_QM_CPU_EPP_CFG(cpu), 0);
+
+	memset(radio->epp, 0, RTL_NI_QM_VOQS * RTL_NI_WIFI_EPP_BYTES);
+	for (i = 0; i < RTL_NI_QM_VOQS; i++) {
+		unsigned int voq_id = cpu * RTL_NI_QM_VOQS + i;
+		u32 wr;
+
+		rtl_ni_write(ni, RTL_QM_CPU_EPP_FIFO0_CFG(voq_id), eq_prof);
+		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_PADDR_START(voq_id),
+			     epp_dma + i * RTL_NI_WIFI_EPP_BYTES);
+		wr = rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
+		     (RTL_NI_WIFI_EPP_BYTES - 1);
+		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id), wr);
+	}
+
+	/* Pre-fill 2 KiB buffers before RMU0_RX_EN via CPU0 push port. */
+	for (i = 0; i < push_bufs; i++) {
+		unsigned int chunk = i / RTL_NI_WIFI_EQ_CHUNK_BUFS;
+		unsigned int off = (i % RTL_NI_WIFI_EQ_CHUNK_BUFS) *
+				   RTL_NI_QM_BUF_SIZE;
+		u32 addr = lower_32_bits(radio->eq_chunk_dma[chunk]) + off;
+
+		ret = rtl_ni_qm_push(ni, 0, addr, eq);
+		if (ret)
+			return ret;
+	}
+
+	/* L2FE PDPID map + ELPB + L3TE CB credits (keep ES/SCH disabled until attach). */
+	for (i = 0; i < 8; i++) {
+		ret = rtl_ni_qm_port_map(ni, (i * 64) | ldpid, 9);
+		if (ret)
+			return ret;
+	}
+	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, RTL_L2FE_PLC_ELPB_STP_STATUS);
+	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
+	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid);
+	if (ret)
+		return ret;
+
+	rtl_ni_write(ni, RTL_TE_CB_PORT_THRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
+		     FIELD_PREP(RTL_TE_CB_PORT_HTH, port_base / 8) |
+		     FIELD_PREP(RTL_TE_CB_PORT_LTH, port_base / 64));
+	rtl_ni_write(ni,
+		     RTL_TE_CB_PORT_GRPTHRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
+		     QM_CPU_BURST_UNLIMITED);
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
+		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12));
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, push_bufs * 7 / 8) |
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, push_bufs * 6 / 8));
+	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
+				    voq_prof);
+	if (ret)
+		return ret;
+
+	rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
+		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, push_bufs) |
+		     RTL_TE_CB_FREECNT_CNT0_MSB |
+		     RTL_TE_CB_FREECNT_CNT1_MSB);
+	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS, cpu);
+	if (ret)
+		return ret;
+	rtl_ni_rmw(ni, RTL_TE_CB_PORT_THRSH_SELECT0, 3U << (cpu * 2),
+		   QM_WIFI_CREDIT_PROFILE << (cpu * 2));
+	rtl_ni_write(ni, RTL_TE_CB_EQ_PROFILE_THRSH(eq_prof),
+		     FIELD_PREP(RTL_TE_CB_EQ_TH0, 12) |
+		     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
+	for (voq = cpu * RTL_NI_QM_VOQS;
+	     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
+		rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, voq_prof);
+		ret = rtl_ni_qm_table_write(ni,
+					    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
+					    voq);
+		if (ret)
+			return ret;
+	}
+
+	rtl_ni_write(ni, RTL_QM_SCH_CFG(cpu), 0);
+	radio->pool_ready = true;
+	dev_info(ni->dev,
+		 "L3QM WFO pool ready for radio%u (cpu=%u ldpid=0x%02x eq=%u bufs=%u bid=%u..%u epp=%pad mon=%08x/%08x pa_req=%lu)\n",
+		 slot, cpu, ldpid, eq, radio->eq_bufs, radio->bid_base,
+		 radio->bid_base + radio->eq_bufs - 1, &radio->epp_dma,
+		 rtl_ni_read(ni, RTL_QM_MONITOR1_EQ(eq)),
+		 rtl_ni_read(ni, RTL_QM_MONITOR1_EQ(eq) + 4),
+		 rtl_ni_read(ni, RTL_QM_EQM_PA_REQ(eq)) & RTL_QM_EQM_PA_REQ_CNT);
+	return 0;
+}
+
+static int rtl_ni_qm_wifi_radio_enable_locked(struct rtl9617c_ni *ni,
+					      unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	unsigned int cpu = radio->cpu;
+	unsigned int i;
+
+	for (i = 0; i < RTL_NI_QM_VOQS; i++) {
+		unsigned int voq_id = cpu * RTL_NI_QM_VOQS + i;
+		u32 wr;
+
+		wr = rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
+		     (RTL_NI_WIFI_EPP_BYTES - 1);
+		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id), wr);
+	}
+	rtl_ni_write(ni, RTL_QM_SCH_CFG(cpu), RTL_QM_SCH_VOQ_EN);
+	rtl_ni_rmw(ni, RTL_QM_ES_CTRL, 0, BIT(cpu));
+
+	dev_info(ni->dev,
+		 "L3QM WFO RX armed for radio%u (cpu=%u ldpid=0x%02x eq=%u bufs=%u bid=%u..%u epp=%pad)\n",
+		 slot, cpu, QM_CPU_PORT + cpu, radio->eq, radio->eq_bufs,
+		 radio->bid_base, radio->bid_base + radio->eq_bufs - 1,
+		 &radio->epp_dma);
+	return 0;
+}
+
+static int rtl_ni_qm_wifi_radio_program_locked(struct rtl9617c_ni *ni,
+					       unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+
+	if (radio->pool_ready)
+		return rtl_ni_qm_wifi_radio_enable_locked(ni, slot);
+
+	{
+	unsigned int cpu = radio->cpu;
+	unsigned int ldpid = QM_CPU_PORT + cpu;
+	unsigned int eq = radio->eq;
+	unsigned int eq_prof = radio->eq_profile;
+	unsigned int voq_prof = radio->voq_profile;
+	unsigned int push_bufs = radio->eq_bufs - 4;
+	unsigned int port_base = min_t(unsigned int, push_bufs,
+				       RTL_NI_WIFI_EQ_2G_BUFS - 4);
+	unsigned int i, voq;
+	u32 epp_dma = lower_32_bits(radio->epp_dma);
+	int ret;
+
+	/* 1. Program single non-ACE EQ pool for this WFO radio. */
+	rtl_ni_qm_eq_cfg(ni, eq, RTL_QM_EQ_CFG0_EN,
+			 FIELD_PREP(RTL_QM_EQ_CFG1_TOTAL_BUFS,
+				    radio->eq_bufs) |
+			 FIELD_PREP(RTL_QM_EQ_CFG1_BID_START, radio->bid_base),
+			 FIELD_PREP(RTL_QM_EQ_CFG2_BUFSZ,
+				    QM_EQ_CFG2_BUFSZ_2048) |
+			 RTL_QM_EQ_CFG2_CPU_EQ |
+			 FIELD_PREP(RTL_QM_EQ_CFG2_REFILL_THS, 24),
+			 QM_EQ_CFG_DESC, 2);
+
+	rtl_ni_write(ni, RTL_QM_EQ_PROFILE(eq_prof),
+		     FIELD_PREP(RTL_QM_EQ_PROF_EQP0, eq) |
+		     FIELD_PREP(RTL_QM_EQ_PROF_EQP1, 15));
+	rtl_ni_write(ni, RTL_QM_DEST_PORT_EQ_CFG(cpu), eq_prof);
+	rtl_ni_write(ni, RTL_QM_DEST_PORT_PKT_BUF_CFG(cpu),
+		     RTL_QM_PACKET_LAYOUT);
+
+	/* Pulse ONLY this radio's EQ bit (never LOAD_ALL on live CPU0..3). */
+	rtl_ni_write(ni, RTL_QM_HDM_WRITE_PROTECT,
+		     RTL_QM_HDM_WRITE_PROTECT_UNLOCK);
+	wmb();
+	rtl_ni_write(ni, RTL_QM_EQ_CFG_LOAD, BIT(eq));
+	wmb();
+	udelay(50);
+	rtl_ni_write(ni, RTL_QM_EQ_CFG_LOAD, 0);
+	rtl_ni_write(ni, RTL_QM_HDM_WRITE_PROTECT, 0);
+
+	/* 2. AXI attributes for EQ (non-ACE) and CPU port 4/5 EPP writes. */
+	ret = rtl_ni_qm_attribute(ni, eq, 0);
+	if (ret)
+		return ret;
+	ret = rtl_ni_qm_attribute(ni, QM_ATTRIBUTE_CPU_ENTRY + cpu,
+				  QM_ATTRIBUTE_CPU);
+	if (ret)
+		return ret;
+
+	/* 3. 32 KiB EPP FIFO profile & 8 VoQ rings; keep ARM P7..4 IRQ masked. */
+	rtl_ni_rmw(ni, RTL_QM_EPP64_P7_4_INT_EN,
+		   RTL_QM_EPP64_P_INT_EN(slot), 0);
+	rtl_ni_rmw(ni, RTL_QM_CPU_EPP_FIFO_CFG_PROFILE(eq_prof),
+		   RTL_QM_EPP_FIFO_CFG_MASK,
+		   FIELD_PREP(RTL_QM_EPP_FIFO_SIZE,
+			      RTL_NI_WIFI_EPP_BYTES / 16) |
+		   FIELD_PREP(RTL_QM_EPP_FIFO_TIMER_THS, 15) |
+		   FIELD_PREP(RTL_QM_EPP_FIFO_HIGH_THS, 2));
+	rtl_ni_write(ni, RTL_QM_CPU_EPP_CFG(cpu), 0);
+
+	for (i = 0; i < RTL_NI_QM_VOQS; i++) {
+		unsigned int voq_id = cpu * RTL_NI_QM_VOQS + i;
+		u32 wr;
+
+		rtl_ni_write(ni, RTL_QM_CPU_EPP_FIFO0_CFG(voq_id), eq_prof);
+		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_PADDR_START(voq_id),
+			     epp_dma + i * RTL_NI_WIFI_EPP_BYTES);
+		wr = rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
+		     (RTL_NI_WIFI_EPP_BYTES - 1);
+		rtl_ni_write(ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id), wr);
+	}
+
+	/* 4. Pre-fill 2 KiB buffers into this radio's EQ pool. */
+	for (i = 0; i < push_bufs; i++) {
+		unsigned int chunk = i / RTL_NI_WIFI_EQ_CHUNK_BUFS;
+		unsigned int off = (i % RTL_NI_WIFI_EQ_CHUNK_BUFS) *
+				   RTL_NI_QM_BUF_SIZE;
+		u32 addr = lower_32_bits(radio->eq_chunk_dma[chunk]) + off;
+
+		ret = rtl_ni_qm_push(ni, 0, addr, eq);
+		if (ret)
+			return ret;
+	}
+
+	/* 5. L2FE PDPID map + ELPB + L3TE CB credits + QM scheduler enable. */
+	for (i = 0; i < 8; i++) {
+		ret = rtl_ni_qm_port_map(ni, (i * 64) | ldpid, 9);
+		if (ret)
+			return ret;
+	}
+	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, RTL_L2FE_PLC_ELPB_STP_STATUS);
+	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
+	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid);
+	if (ret)
+		return ret;
+
+	rtl_ni_write(ni, RTL_TE_CB_PORT_THRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
+		     FIELD_PREP(RTL_TE_CB_PORT_HTH, port_base / 8) |
+		     FIELD_PREP(RTL_TE_CB_PORT_LTH, port_base / 64));
+	rtl_ni_write(ni,
+		     RTL_TE_CB_PORT_GRPTHRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
+		     QM_CPU_BURST_UNLIMITED);
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
+		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12));
+	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, push_bufs * 7 / 8) |
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, push_bufs * 6 / 8));
+	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
+				    voq_prof);
+	if (ret)
+		return ret;
+
+	rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
+		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, push_bufs) |
+		     RTL_TE_CB_FREECNT_CNT0_MSB |
+		     RTL_TE_CB_FREECNT_CNT1_MSB);
+	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS, cpu);
+	if (ret)
+		return ret;
+	rtl_ni_rmw(ni, RTL_TE_CB_PORT_THRSH_SELECT0, 3U << (cpu * 2),
+		   QM_WIFI_CREDIT_PROFILE << (cpu * 2));
+	rtl_ni_write(ni, RTL_TE_CB_EQ_PROFILE_THRSH(eq_prof),
+		     FIELD_PREP(RTL_TE_CB_EQ_TH0, 12) |
+		     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
+	for (voq = cpu * RTL_NI_QM_VOQS;
+	     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
+		rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, voq_prof);
+		ret = rtl_ni_qm_table_write(ni,
+					    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
+					    voq);
+		if (ret)
+			return ret;
+	}
+
+	rtl_ni_write(ni, RTL_QM_SCH_CFG(cpu), RTL_QM_SCH_VOQ_EN);
+	rtl_ni_rmw(ni, RTL_QM_ES_CTRL, 0, BIT(cpu));
+
+	dev_info(ni->dev,
+		 "L3QM WFO RX armed for radio%u (cpu=%u ldpid=0x%02x eq=%u bufs=%u bid=%u..%u epp=%pad)\n",
+		 slot, cpu, ldpid, eq, radio->eq_bufs, radio->bid_base,
+		 radio->bid_base + radio->eq_bufs - 1, &radio->epp_dma);
+	return 0;
+	}
+}
+
+static void rtl_ni_qm_wifi_radio_stop_locked(struct rtl9617c_ni *ni,
+					     unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+
+	rtl_ni_rmw(ni, RTL_QM_ES_CTRL, BIT(radio->cpu), 0);
+	rtl_ni_write(ni, RTL_QM_SCH_CFG(radio->cpu), 0);
+	if (!radio->pool_ready)
+		rtl_ni_write(ni, RTL_QM_EQ_CFG0(radio->eq), 0);
+}
+
+int rtl_ni_qm_wifi_radio_attach(struct rtl9617c_ni *ni, unsigned int slot,
+				struct rtl9617c_wifi_radio_info *info)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	unsigned int cos;
+	bool was_ready = radio->pool_ready;
+	int ret;
+
+	if (ni->qm.pe_rx[slot].active)
+		return -EBUSY;
+	if (!ni->qm.ready)
+		return -EAGAIN;
+
+	if (!was_ready) {
+		ret = rtl_ni_qm_wifi_radio_alloc_mem(ni, slot);
+		if (ret)
+			return ret;
+	}
+
+	ret = rtl_ni_qm_wifi_radio_program_locked(ni, slot);
+	if (ret) {
+		rtl_ni_qm_wifi_radio_stop_locked(ni, slot);
+		if (!was_ready)
+			rtl_ni_qm_wifi_radio_free_mem(ni, radio);
+		return ret;
+	}
+
+	info->cpu = radio->cpu;
+	info->eq = radio->eq;
+	info->epp_prod_reg = RTL_QM_CPUEPP_FIFO_WRPTR(radio->cpu * 8);
+	info->epp_cons_reg = RTL_QM_CPUEPP_FIFO_RDPTR(radio->cpu * 8);
+	info->epp_base_reg = RTL_QM_CPUEPP_FIFO_PADDR_START(radio->cpu * 8);
+	info->eq_push_reg = RTL_QM_CPU_PUSH_RDY_REG(radio->cpu);
+	info->epp_shift = RTL_NI_WIFI_EPP_SHIFT;
+	info->epp_base = rtl_ni_read(ni, info->epp_base_reg);
+	for (cos = 0; cos < RTL_NI_QM_VOQS; cos++)
+		info->epp_cursors[cos] =
+			rtl_ni_read(ni,
+				    RTL_QM_CPUEPP_FIFO_RDPTR(radio->cpu * 8 +
+							     cos));
+	info->epp_cursor = info->epp_cursors[0];
+	return 0;
+}
+
+void rtl_ni_qm_wifi_radio_detach(struct rtl9617c_ni *ni, unsigned int slot)
+{
+	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+
+	if (ni->qm.ready)
+		rtl_ni_qm_wifi_radio_stop_locked(ni, slot);
+	if (!radio->pool_ready)
+		rtl_ni_qm_wifi_radio_free_mem(ni, radio);
+}
 
 static int rtl_ni_qm_pon_map(struct rtl9617c_ni *ni)
 {
@@ -735,7 +1251,10 @@ static int rtl_ni_qm_lan_deepq(struct rtl9617c_ni *ni)
 	rtl_ni_qm_eq_cfg(ni, QM_LAN_DQ_EQ_SHARED,
 			 lower_32_bits(qm->lan_dq_dma) | RTL_QM_EQ_CFG0_EN,
 			 FIELD_PREP(RTL_QM_EQ_CFG1_TOTAL_BUFS, count) |
-			 FIELD_PREP(RTL_QM_EQ_CFG1_BID_START, QM_LAN_DQ_DDR_BID_BASE),
+			 FIELD_PREP(RTL_QM_EQ_CFG1_BID_START,
+				    rtl_ni_qm_has_wifi_wfo() ?
+				    QM_LAN_DQ_DDR_BID_BASE_WIFI :
+				    QM_LAN_DQ_DDR_BID_BASE),
 			 QM_EQ_CFG2_HEAD_DEFAULT |
 			 FIELD_PREP(RTL_QM_EQ_CFG2_BUFSZ, QM_EQ_CFG2_BUFSZ_2048),
 			 QM_EQ_CFG3_NONCPU, 0);
@@ -954,8 +1473,8 @@ static int rtl_ni_qm_cpu_credits(struct rtl9617c_ni *ni)
 	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
 		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 3));
 	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, RTL_NI_QM_EQ_BUFS * 7 / 8) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, RTL_NI_QM_EQ_BUFS * 6 / 8));
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, RTL_NI_QM_BUFS * 7 / 8) |
+		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, RTL_NI_QM_BUFS * 6 / 8));
 	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS, 0);
 	if (ret)
 		return ret;
@@ -974,7 +1493,9 @@ static int rtl_ni_qm_cpu_credits(struct rtl9617c_ni *ni)
 static int rtl_ni_qm_lan_dq_alloc(struct rtl9617c_ni *ni)
 {
 	struct rtl_ni_qm *qm = &ni->qm;
-	size_t size = (size_t)QM_LAN_DQ_DDR_BUFS * RTL_NI_DQ_BUF_SIZE;
+	unsigned int ddr_bufs = rtl_ni_qm_has_wifi_wfo() ?
+				QM_LAN_DQ_DDR_BUFS_WIFI : QM_LAN_DQ_DDR_BUFS;
+	size_t size = (size_t)ddr_bufs * RTL_NI_DQ_BUF_SIZE;
 	struct device_node *np;
 	struct resource region;
 
@@ -1008,7 +1529,7 @@ static int rtl_ni_qm_lan_dq_alloc(struct rtl9617c_ni *ni)
 	}
 
 	qm->lan_dq_size = size;
-	qm->lan_dq_bufs = QM_LAN_DQ_DDR_BUFS;
+	qm->lan_dq_bufs = ddr_bufs;
 	return 0;
 }
 
@@ -1169,6 +1690,15 @@ int rtl_ni_qm_alloc(struct rtl9617c_ni *ni)
 		rtl_ni_qm_free(ni);
 		return ret;
 	}
+	if (rtl_ni_qm_has_wifi_wfo()) {
+		for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
+			ret = rtl_ni_qm_wifi_radio_alloc_mem(ni, c);
+			if (ret) {
+				rtl_ni_qm_free(ni);
+				return ret;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -1179,6 +1709,8 @@ void rtl_ni_qm_free(struct rtl9617c_ni *ni)
 
 	rtl_ni_qm_drain_slots(ni);
 	rtl_ni_qm_lan_dq_free(ni);
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+		rtl_ni_qm_wifi_radio_free_mem(ni, &ni->wifi_radio[c]);
 	for (c = 0; c < qm->num_rxq; c++) {
 		if (!qm->rxq[c].pool)
 			continue;
@@ -1253,6 +1785,8 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	qm->ready = false;
 	for (c = 0; c < qm->num_rxq; c++)
 		qm->rxq[c].ready = false;
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+		ni->wifi_radio[c].pool_ready = false;
 
 	rtl_ni_rmw(ni, RTL_TE_CB_CTRL, RTL_TE_CB_SCAN_EN, 0);
 	rtl_ni_rmw(ni, RTL_QM_RMU0_CTRL, RTL_QM_RMU0_RX_EN, 0);
@@ -1343,6 +1877,8 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 			     FIELD_PREP(RTL_QM_PKT_BUF_TAIL_REST,
 					RTL_NI_QM_TAILROOM / 16));
 	}
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+		rtl_ni_qm_wifi_radio_eq_setup(ni, c);
 	rtl_ni_write(ni, RTL_QM_HDM_WRITE_PROTECT,
 		     RTL_QM_HDM_WRITE_PROTECT_UNLOCK);
 	wmb();
@@ -1424,6 +1960,11 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	ret = rtl_ni_qm_cpu_credits(ni);
 	if (ret)
 		goto err_drain;
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
+		ret = rtl_ni_qm_wifi_radio_pool_init(ni, c);
+		if (ret)
+			goto err_drain;
+	}
 	for (c = 0; c < qm->num_rxq; c++)
 		rtl_ni_write(ni, RTL_QM_SCH_CFG(c), RTL_QM_SCH_VOQ_EN);
 	rtl_ni_rmw(ni, RTL_NI_GLB_INTERNAL_PORT_ID_CFG,
@@ -1477,6 +2018,15 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 					 c, ret);
 		}
 	}
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
+		if (ni->wifi_radio[c].active) {
+			ret = rtl_ni_qm_wifi_radio_program_locked(ni, c);
+			if (ret)
+				dev_warn(ni->dev,
+					 "WFO radio%u L3QM RX re-arm failed: %d\n",
+					 c, ret);
+		}
+	}
 	for (c = 0; c < qm->num_rxq; c++)
 		qm->rxq[c].ready = true;
 	qm->ready = true;
@@ -1494,6 +2044,8 @@ void rtl_ni_qm_stop(struct rtl9617c_ni *ni)
 	ni->qm.ready = false;
 	for (c = 0; c < ni->qm.num_rxq; c++)
 		ni->qm.rxq[c].ready = false;
+	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+		ni->wifi_radio[c].pool_ready = false;
 	if (ni->qm.lan_dq_bufs)
 		rtl_ni_qm_lan_dq_enable(ni, false);
 	rtl_ni_rmw(ni, RTL_TE_CB_CTRL, RTL_TE_CB_SCAN_EN, 0);
@@ -1534,28 +2086,56 @@ static bool rtl_ni_rx_csum_valid(u32 cmd, const u8 *frame, unsigned int len)
 	}
 }
 
-static void rtl_ni_qm_retire(struct rtl_ni_rxq *rxq, unsigned int voq, u32 cmd,
-			     bool refill)
+static void rtl_ni_qm_retire_flush(struct rtl_ni_rxq *rxq, unsigned int voq)
 {
 	unsigned int voq_id = rxq->id * RTL_NI_QM_VOQS + voq;
 
-	rxq->read[voq] = (rxq->read[voq] + RTL_NI_QM_CMD_SIZE) & QM_RING_ADDR_MASK;
 	mb();
 	rtl_ni_write(rxq->ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id), rxq->read[voq]);
+}
+
+static void rtl_ni_qm_retire(struct rtl_ni_rxq *rxq, unsigned int voq, u32 cmd,
+			     bool refill, unsigned int *retired)
+{
+	rxq->read[voq] = (rxq->read[voq] + RTL_NI_QM_CMD_SIZE) & QM_RING_ADDR_MASK;
+	if (!(++(*retired) & 15))
+		rtl_ni_qm_retire_flush(rxq, voq);
 	if (refill)
 		rtl_ni_qm_refill_add(rxq, cmd);
 }
 
 static void rtl_ni_qm_deliver(struct rtl_ni_rxq *rxq, struct sk_buff *skb,
-			      u32 cmd, u32 h0, u32 h1, bool csum)
+			      u32 cmd, u32 h0, u32 h1, bool csum,
+			      unsigned int wifi_id, bool wifi_forwarded)
 {
 	unsigned int source = FIELD_GET(QM_HDR_SOURCE, h1);
 	struct rtl9617c_ni *ni = rxq->ni;
 	struct napi_struct *napi = &rxq->napi;
+	struct rtl9617c_ni_wifi_endpoint *wifi;
 	struct rtl9617c_ni_endpoint *endpoint;
 	struct net_device *dev;
 
 	rcu_read_lock();
+	if (wifi_id) {
+		wifi = wifi_id <= RTL_NI_WIFI_IDS ?
+		       rcu_dereference(ni->wifi[wifi_id]) : NULL;
+		if (wifi && netif_running(wifi->netdev)) {
+			if (csum &&
+			    (wifi_forwarded ||
+			     get_unaligned_be16(skb->data + 12) == ETH_P_IP) &&
+			    rtl_ni_rx_csum_valid(cmd, skb->data, skb->len))
+				skb->ip_summed = CHECKSUM_UNNECESSARY;
+			skb->dev = wifi->netdev;
+			skb->priority = h1 & 7;
+			atomic_long_inc(&rxq->rx_pkts);
+			wifi->receive(wifi, napi, skb, wifi_forwarded);
+		} else {
+			atomic_long_inc(&ni->rx_dropped);
+			dev_kfree_skb_any(skb);
+		}
+		rcu_read_unlock();
+		return;
+	}
 	if (source >= RTL_NI_PORTS) {
 		endpoint = rcu_dereference(ni->pon);
 		if (endpoint && (source == QM_SOURCE_PON ||
@@ -1609,20 +2189,23 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 		unsigned int wr = rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
 				  QM_EPP_WRITE_MASK;
 		bool full = rxq->read[voq] == wr && nonempty;
+		unsigned int retired = 0;
 
 		while ((rxq->read[voq] != wr || full) && count < budget) {
 			void *entry = rxq->ring + voq * RTL_NI_QM_RING_SIZE +
 				      rxq->read[voq];
-			unsigned int eq, len, hdr, sync_len;
+			unsigned int eq, len, hdr, sync_len, wifi_id = 0;
+			bool wifi_forwarded = false;
 			struct page *page, *new_page = NULL;
 			struct sk_buff *skb;
-			u32 cmd, dma, h0, h1;
+			u32 cmd, length_word, dma, h0, h1;
 			int eq_slot, slot_idx;
 			void *va, *data;
 
 			full = false;
 			dma_rmb();
 			cmd = get_unaligned_le32(entry);
+			length_word = get_unaligned_le32(entry + 4);
 			eq = FIELD_GET(QM_CMD_EQ, cmd);
 			eq_slot = (eq == rxq->eq0) ? 0 : (eq == rxq->eq1) ? 1 : -1;
 			if (eq_slot >= 0 &&
@@ -1634,7 +2217,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			slot_idx = rtl_ni_qm_slot_lookup(rxq->rx_slots, dma);
 			if (slot_idx < 0 || eq_slot < 0) {
 				atomic_long_inc(&ni->rx_errors);
-				rtl_ni_qm_retire(rxq, voq, cmd, false);
+				rtl_ni_qm_retire(rxq, voq, cmd, false, &retired);
 				continue;
 			}
 
@@ -1650,13 +2233,36 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			len = FIELD_GET(QM_HDR_LEN, h1);
 			if (h0 & QM_HDR_EXT)
 				len -= 8;
+			wifi_id = rtl_wifi_epp_id(length_word);
+			wifi_forwarded = !!wifi_id;
+			if (wifi_forwarded) {
+				int payload = rtl_wifi_epp_length(length_word,
+					RTL_NI_QM_DATA_SIZE - RTL_WIFI_INTERNAL_BYTES);
+
+				if (payload < 0) {
+					atomic_long_inc(&ni->rx_errors);
+					dma_sync_single_for_device(ni->dev,
+								   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
+								   64, DMA_FROM_DEVICE);
+					rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
+					continue;
+				}
+				len = payload;
+				hdr = RTL_WIFI_INTERNAL_BYTES;
+			} else if ((h0 & QM_HDR_EXT) &&
+				   FIELD_GET(QM_HDR_SOURCE, h1) == RTL_WIFI_SOURCE) {
+				u32 metadata = get_unaligned_be32(data + 12);
+
+				if (((metadata >> 8) & 15) != 15)
+					wifi_id = metadata & 255;
+			}
 			if ((cmd & QM_CMD_VALID) != QM_CMD_VALID || len < ETH_HLEN ||
 			    len > RTL_NI_QM_DATA_SIZE - hdr) {
 				atomic_long_inc(&ni->rx_errors);
 				dma_sync_single_for_device(ni->dev,
 							   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 							   64, DMA_FROM_DEVICE);
-				rtl_ni_qm_retire(rxq, voq, cmd, true);
+				rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
 				continue;
 			}
 
@@ -1667,7 +2273,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 							hdr + len - 64,
 							DMA_FROM_DEVICE);
 
-			if (zc_en && len > RTL_NI_RX_COPYBREAK) {
+			if (zc_en && !wifi_forwarded &&
+			    len > RTL_NI_RX_COPYBREAK) {
 				dma_addr_t new_dma = 0;
 
 				new_page = page_pool_dev_alloc_pages(rxq->pool);
@@ -1698,10 +2305,13 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 						new_cmd = (lower_32_bits(new_dma) &
 							   QM_CMD_ADDR) |
 							  FIELD_PREP(QM_CMD_EQ, eq);
-						rtl_ni_qm_retire(rxq, voq, new_cmd, true);
+						rtl_ni_qm_retire(rxq, voq, new_cmd, true,
+								 &retired);
 						zc_pkts++;
 						rtl_ni_qm_deliver(rxq, skb, cmd,
-								  h0, h1, csum);
+								  h0, h1, csum,
+								  wifi_id,
+								  wifi_forwarded);
 						continue;
 					}
 					page_pool_put_full_page(rxq->pool, new_page, true);
@@ -1710,7 +2320,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 								   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 								   sync_len,
 								   DMA_FROM_DEVICE);
-					rtl_ni_qm_retire(rxq, voq, cmd, true);
+					rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
 					continue;
 				}
 				fb_pkts++;
@@ -1726,10 +2336,13 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			dma_sync_single_for_device(ni->dev,
 						   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 						   sync_len, DMA_FROM_DEVICE);
-			rtl_ni_qm_retire(rxq, voq, cmd, true);
+			rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
 			if (likely(skb))
-				rtl_ni_qm_deliver(rxq, skb, cmd, h0, h1, csum);
+				rtl_ni_qm_deliver(rxq, skb, cmd, h0, h1, csum,
+						  wifi_id, wifi_forwarded);
 		}
+		if (retired & 15)
+			rtl_ni_qm_retire_flush(rxq, voq);
 	}
 
 	if (zc_pkts)

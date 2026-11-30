@@ -155,7 +155,15 @@ static void rtl_fe_action_pack(u32 *words, unsigned int word_count,
 	rtl_fe_action_set_mode(words, RTL_FE_DPID_PRI, 1, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_PERMIT, 1, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_DEEPQ, action->deep_queue, napt6);
-	rtl_fe_action_set_mode(words, RTL_FE_MCGID, action->destination, napt6);
+	rtl_fe_action_set_mode(words, RTL_FE_MCGID,
+			       action->mcgid ? action->mcgid : action->destination,
+			       napt6);
+	if (!action->vxlan_sport_en) {
+		rtl_fe_action_set_mode(words, RTL_FE_MDATA_BYTE_VLD,
+				       action->mdata_byte_vld, napt6);
+		rtl_fe_action_set_mode(words, RTL_FE_MDATA_BYTE,
+				       action->mdata_byte, napt6);
+	}
 	rtl_fe_action_set_mode(words, RTL_FE_L3_IF_VLD, l3, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_SMAC_TRANS, action->bridge, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_IGR_L3_IF_IDX,
@@ -461,6 +469,11 @@ void rtl_fe_mask_bridge(u32 words[RTL_FE_MASK_WORDS])
 unsigned int rtl_fe_hash_bucket(u16 crc16)
 {
 	return crc16 & 0xffe0;
+}
+
+void rtl_fe_wifi_mask(u32 words[RTL_FE_MASK_WORDS])
+{
+	rtl_fe_bits_set(words, 135, 8, 0);
 }
 
 void rtl_fe_cpu_miss(u32 words[4])

@@ -129,12 +129,19 @@ struct taurus_pcie {
 								 TAURUS_ATU_ACE_USER_EN | \
 								 TAURUS_ATU_ACE_PROT_EN | \
 								 TAURUS_ATU_ACE_CACHE_EN)
+#define TAURUS_ATU_ACE_RAW_CFG					(TAURUS_ATU_ACE_ARPROT_NS | \
+								 TAURUS_ATU_ACE_AWPROT_NS | \
+								 TAURUS_ATU_ACE_USER_EN | \
+								 TAURUS_ATU_ACE_PROT_EN | \
+								 TAURUS_ATU_ACE_CACHE_EN)
 #define TAURUS_ATU_AXUSER_OUTER_SHAREABLE			FIELD_PREP(GENMASK(7, 6), 2)
 
 #define TAURUS_ATU_TLB_COUNT					8
 #define TAURUS_ATU_DDR_LOW_INPUT				0x00000
+#define TAURUS_ATU_DDR_RAW_INPUT				0x08000
 #define TAURUS_ATU_DDR_HIGH_INPUT				0x18000
 #define TAURUS_ATU_DDR_WINDOW_PAGES				(SZ_2G / SZ_64K)
+#define TAURUS_ATU_DDR_RAW_PAGES				(SZ_512M / SZ_64K)
 #define TAURUS_ATU_DEFAULT_HI_ADDR				0x4
 
 static const char * const taurus_pcie_ltssm_names[] = {
@@ -890,6 +897,20 @@ static int taurus_pcie_atu_set_entry(struct taurus_pcie *pcie, u32 idx,
 	return taurus_pcie_atu_write_ctrl(pcie, idx, true);
 }
 
+static int taurus_pcie_atu_set_raw_entry(struct taurus_pcie *pcie, u32 idx,
+					 u32 input, u32 pages, u32 output)
+{
+	writel(input, pcie->coherent_atu + TAURUS_ATU_INPUT);
+	writel(~(pages - 1), pcie->coherent_atu + TAURUS_ATU_MASK);
+	writel(output, pcie->coherent_atu + TAURUS_ATU_OUTPUT);
+	writel(TAURUS_ATU_ACE_RAW_CFG,
+	       pcie->coherent_atu + TAURUS_ATU_ACE_CFG);
+	writel(0, pcie->coherent_atu + TAURUS_ATU_AXI_ARUSER);
+	writel(0, pcie->coherent_atu + TAURUS_ATU_AXI_AWUSER);
+
+	return taurus_pcie_atu_write_ctrl(pcie, idx, true);
+}
+
 static int taurus_pcie_atu_init(struct taurus_pcie *pcie)
 {
 	u32 hi_offset;
@@ -918,7 +939,16 @@ static int taurus_pcie_atu_init(struct taurus_pcie *pcie)
 	if (ret)
 		return ret;
 
-	dev_info(pcie->pci->dev, "coherent ATU enabled (hi_addr 0x%x)\n",
+	/*
+	 * Raw non-coherent DDR alias (0x80000000..0x9fffffff -> 0x00000000..0x1fffffff)
+	 * so Wi-Fi chips bypass CCI when fetching PE-written TXBDs/RXBDs from DDR.
+	 */
+	ret = taurus_pcie_atu_set_raw_entry(pcie, 2, TAURUS_ATU_DDR_RAW_INPUT,
+					    TAURUS_ATU_DDR_RAW_PAGES, 0);
+	if (ret)
+		return ret;
+
+	dev_info(pcie->pci->dev, "coherent ATU enabled (hi_addr 0x%x, raw DDR alias 0x80000000)\n",
 		 pcie->coherent_hi_addr);
 
 	return 0;

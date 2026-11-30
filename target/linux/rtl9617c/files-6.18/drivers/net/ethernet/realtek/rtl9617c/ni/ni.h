@@ -16,6 +16,8 @@
 #include <linux/workqueue.h>
 #include <net/page_pool/helpers.h>
 
+#include <linux/rtl9617c-wifi.h>
+
 #include "rtl9617c_ni.h"
 #include "ni_te_flow.h"
 #include "rtl9617c_regs.h"
@@ -40,7 +42,7 @@
 #define RTL_NI_TX_MAX_FRAGS		(MAX_SKB_FRAGS + 2)
 
 #define RTL_NI_QM_VOQS			8
-#define RTL_NI_QM_RING_SIZE		1024
+#define RTL_NI_QM_RING_SIZE		4096
 #define RTL_NI_QM_CMD_SIZE		8
 #define RTL_NI_QM_EQ			4
 #define RTL_NI_QM_EQS			2
@@ -59,6 +61,18 @@
 #define RTL_NI_RX_COPYBREAK		128U
 #define RTL_NI_QM_PE_EQ			6
 #define RTL_NI_QM_PE_BUFS		2496
+#define RTL_NI_WIFI_IDS			60
+#define RTL_NI_WIFI_RADIOS		2
+#define RTL_NI_WIFI_EQ_5G_BUFS		2496U
+#define RTL_NI_WIFI_EQ_2G_BUFS		1248U
+#define RTL_NI_WIFI_EQ_BUFS		RTL_NI_WIFI_EQ_5G_BUFS
+#define RTL_NI_WIFI_EQ_CHUNK_BUFS	256U
+#define RTL_NI_WIFI_EQ_CHUNKS		DIV_ROUND_UP(RTL_NI_WIFI_EQ_BUFS, \
+						     RTL_NI_WIFI_EQ_CHUNK_BUFS)
+#define RTL_NI_WIFI_EPP_SHIFT		RTL9617C_WIFI_EPP_SHIFT
+#define RTL_NI_WIFI_EPP_BYTES		RTL9617C_WIFI_EPP_BYTES
+#define RTL_NI_WIFI_UPLINK_ENTRIES	1024U
+#define RTL_NI_WIFI_VP_FIRST		9U
 #define RTL_NI_DQ_BUFS			512
 #define RTL_NI_DQ_BUF_SIZE		2048
 #define RTL_NI_DQ_SIZE			(2 * RTL_NI_DQ_BUFS * RTL_NI_DQ_BUF_SIZE)
@@ -252,6 +266,24 @@ struct rtl_ni_pe_rx {
 	dma_addr_t epp_dma;
 };
 
+struct rtl_ni_wifi_radio {
+	void *uplink;
+	dma_addr_t uplink_dma;
+	void *eq_chunk[RTL_NI_WIFI_EQ_CHUNKS];
+	dma_addr_t eq_chunk_dma[RTL_NI_WIFI_EQ_CHUNKS];
+	void *epp;
+	dma_addr_t epp_dma;
+	unsigned int vp;
+	unsigned int cpu;
+	unsigned int eq;
+	unsigned int eq_profile;
+	unsigned int voq_profile;
+	unsigned int eq_bufs;
+	u16 bid_base;
+	bool pool_ready;
+	bool active;
+};
+
 struct rtl_ni_qm {
 	void __iomem *axi;
 	void *dq;
@@ -302,6 +334,8 @@ struct rtl9617c_ni {
 	struct rtl9617c_ni_port *ports[RTL_NI_PORTS];
 	struct net_device __rcu *rx_dev[RTL_NI_PORTS];
 	struct rtl9617c_ni_endpoint __rcu *pon;
+	struct rtl9617c_ni_wifi_endpoint __rcu *wifi[RTL_NI_WIFI_IDS + 1];
+	struct rtl_ni_wifi_radio wifi_radio[RTL_NI_WIFI_RADIOS];
 	u8 mac[ETH_ALEN];
 	bool serdes_on;
 	bool serdes_ready;
@@ -391,6 +425,14 @@ int rtl_ni_tx_offload_prepare_sg(const u8 *head, unsigned int head_len,
 				 unsigned int total_len,
 				 const struct rtl_ni_tx_offload *req,
 				 u32 *para0);
+int rtl_ni_dma_wifi_xmit(struct rtl_ni_dma *dma, struct sk_buff *skb,
+			 unsigned int id);
+int rtl_ni_dma_vp_drain_wait(struct rtl_ni_dma *dma);
+u32 rtl_ni_dma_wifi_vp_reg_read(struct rtl9617c_ni *ni, unsigned int vp);
+int rtl_ni_dma_wifi_vp_start(struct rtl_ni_dma *dma, unsigned int vp,
+			     dma_addr_t uplink_dma, unsigned int order,
+			     void __iomem **vp_regs);
+void rtl_ni_dma_wifi_vp_stop(struct rtl_ni_dma *dma, unsigned int vp);
 
 int rtl_ni_qm_alloc(struct rtl9617c_ni *ni);
 void rtl_ni_qm_free(struct rtl9617c_ni *ni);
@@ -398,6 +440,9 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni);
 void rtl_ni_qm_stop(struct rtl9617c_ni *ni);
 void rtl_ni_qm_drain_slots(struct rtl9617c_ni *ni);
 int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget);
+int rtl_ni_qm_wifi_radio_attach(struct rtl9617c_ni *ni, unsigned int slot,
+				struct rtl9617c_wifi_radio_info *info);
+void rtl_ni_qm_wifi_radio_detach(struct rtl9617c_ni *ni, unsigned int slot);
 int rtl_ni_qm_rss_apply(struct rtl9617c_ni *ni);
 void rtl_ni_qm_register_ni(struct rtl9617c_ni *ni);
 void rtl_ni_qm_unregister_ni(struct rtl9617c_ni *ni);

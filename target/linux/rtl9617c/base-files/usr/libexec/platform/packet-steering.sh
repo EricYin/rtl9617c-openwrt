@@ -120,3 +120,42 @@ for devpath in /sys/class/net/lan* /sys/class/net/pon*; do
 		[ -w "$q" ] && echo "$q_rfs" > "$q" 2>/dev/null || true
 	done
 done
+
+# Configure rtw89 Wi-Fi netdevs: steer GRO-coalesced ingress onto CPU1/CPU3
+# (0xa) with RFS enabled so local socket work stays off CPU0 (PE/NI IRQ core).
+case "$1" in
+	0)
+		wifi_rps_hex="0"
+		wifi_rfs_queue=0
+		;;
+	2)
+		wifi_rps_hex="$all_hex"
+		wifi_rfs_queue=4096
+		;;
+	""|1|*)
+		wifi_rps_mask=$((0xa & all_mask))
+		[ "$wifi_rps_mask" -eq 0 ] && wifi_rps_mask="$all_mask"
+		wifi_rps_hex=$(printf '%x' "$wifi_rps_mask")
+		wifi_rfs_queue=4096
+		;;
+esac
+if [ "$rfs_global" -eq 0 ]; then
+	wifi_rfs_queue=0
+elif [ "$wifi_rfs_queue" -gt "$rfs_global" ]; then
+	wifi_rfs_queue="$rfs_global"
+fi
+
+for driver in /sys/class/net/*/device/driver; do
+	[ -L "$driver" ] || continue
+	case "$(readlink "$driver")" in
+		*/rtw89_*)
+			devpath="${driver%/device/driver}"
+			for q in "$devpath"/queues/rx-*/rps_cpus; do
+				[ -w "$q" ] && echo "$wifi_rps_hex" > "$q" 2>/dev/null || true
+			done
+			for q in "$devpath"/queues/rx-*/rps_flow_cnt; do
+				[ -w "$q" ] && echo "$wifi_rfs_queue" > "$q" 2>/dev/null || true
+			done
+			;;
+	esac
+done

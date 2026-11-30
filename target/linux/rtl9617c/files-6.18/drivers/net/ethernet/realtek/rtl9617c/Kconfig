@@ -46,6 +46,15 @@ config RTL9617C_PON
 	  EPON, GPON and XG(S)-PON MAC of Realtek RTL9617C SoCs.
 	  The module will be called rtl9617c-pon.
 
+config RTL9617C_WIFI
+	tristate "Wi-Fi hardware data path (WFO)"
+	depends on RTL9617C_FE
+	depends on NETFILTER_INGRESS && INET
+	help
+	  Native NI/FE Wi-Fi data path integration for mac80211 AP and STA
+	  interfaces on RTL9617C SoCs.
+	  The module will be called rtl9617c-wifi.
+
 endif # RTL9617C_NI
 
 config RTL9617C_SKB_EXT

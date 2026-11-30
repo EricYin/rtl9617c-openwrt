@@ -1,0 +1,135 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN warning
+
+1. AP firmware images (rtw8852c_ap_fw.bin / rtw8192xb_ap_fw.bin) omit the
+   WoWLAN sub-image by design. Pass rtw89_is_ap_fw(rtwdev) as `nowarn` when
+   probing WoWLAN firmware so boot logs stay clean.
+2. Register `LED_WLAN_5G` (RTL8852C) and `LED_WLAN_2G` (RTL8192XB) LED class
+   devices on AP-firmware boards using the chips' GPIO8 push-pull active-low
+   output (R_AX_GPIO8_15_FUNC_SEL[3:0]=0xf, R_AX_GPIO_EXT_CTRL+2=0x0101,
+   R_AX_GPIO_EXT_CTRL+1 bit 0 = !on), allowing userspace `pon-leds.uc` to
+   bind `netdev` link/rx/tx triggers automatically.
+
+---
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -7621,6 +7621,69 @@ static void rtw89_core_unregister_hw(struct rtw89_dev *rtwdev)
+ 	ieee80211_unregister_hw(hw);
+ }
+ 
++#ifdef CONFIG_LEDS_CLASS
++static int rtw89_ap_led_set_blocking(struct led_classdev *cdev,
++				     enum led_brightness brightness)
++{
++	struct rtw89_dev *rtwdev = container_of(cdev, struct rtw89_dev, ap_led);
++
++	mutex_lock(&rtwdev->ap_led_lock);
++	/* Route software LED0 to GPIO8 in push-pull active-low mode */
++	rtw89_write8_set(rtwdev, R_AX_GPIO8_15_FUNC_SEL, 0x0f);
++	rtw89_write16_set(rtwdev, R_AX_GPIO_EXT_CTRL + 2, 0x0101);
++	if (brightness == LED_OFF)
++		rtw89_write8_set(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(0));
++	else
++		rtw89_write8_clr(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(0));
++	mutex_unlock(&rtwdev->ap_led_lock);
++
++	return 0;
++}
++
++static void rtw89_ap_led_register(struct rtw89_dev *rtwdev)
++{
++	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
++	const char *name;
++	int ret;
++
++	if (!rtw89_is_ap_fw(rtwdev))
++		return;
++
++	if (chip_id == RTL8852C)
++		name = "LED_WLAN_5G";
++	else if (chip_id == RTL8192XB)
++		name = "LED_WLAN_2G";
++	else
++		return;
++
++	mutex_init(&rtwdev->ap_led_lock);
++	rtw89_ap_led_set_blocking(&rtwdev->ap_led, LED_OFF);
++	rtwdev->ap_led.name = name;
++	rtwdev->ap_led.max_brightness = 1;
++	rtwdev->ap_led.brightness = LED_OFF;
++	rtwdev->ap_led.brightness_set_blocking = rtw89_ap_led_set_blocking;
++
++	ret = led_classdev_register(rtwdev->dev, &rtwdev->ap_led);
++	if (ret) {
++		rtw89_warn(rtwdev, "failed to register LED %s: %d\n", name, ret);
++		return;
++	}
++	rtwdev->ap_led_registered = true;
++}
++
++static void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev)
++{
++	if (!rtwdev->ap_led_registered)
++		return;
++
++	led_classdev_unregister(&rtwdev->ap_led);
++	rtwdev->ap_led_registered = false;
++}
++#else
++static inline void rtw89_ap_led_register(struct rtw89_dev *rtwdev) {}
++static inline void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev) {}
++#endif
++
+ int rtw89_core_register(struct rtw89_dev *rtwdev)
+ {
+ 	int ret;
+@@ -7633,6 +7696,7 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
+ 
+ 	rtw89_phy_dm_init_data(rtwdev);
+ 	rtw89_debugfs_init(rtwdev);
++	rtw89_ap_led_register(rtwdev);
+ 
+ 	return 0;
+ }
+@@ -7640,6 +7704,7 @@ EXPORT_SYMBOL(rtw89_core_register);
+ 
+ void rtw89_core_unregister(struct rtw89_dev *rtwdev)
+ {
++	rtw89_ap_led_unregister(rtwdev);
+ 	rtw89_core_unregister_hw(rtwdev);
+ 
+ 	rtw89_debugfs_deinit(rtwdev);
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -10,6 +10,7 @@
+ #include <linux/dmi.h>
+ #include <linux/firmware.h>
+ #include <linux/iopoll.h>
++#include <linux/leds.h>
+ #include <linux/workqueue.h>
+ #include <net/mac80211.h>
+ 
+@@ -6617,6 +6618,12 @@ struct rtw89_dev {
+ 	struct rtw89_debugfs *debugfs;
+ 	struct rtw89_vif *pure_monitor_mode_vif;
+ 
++#ifdef CONFIG_LEDS_CLASS
++	struct mutex ap_led_lock;
++	struct led_classdev ap_led;
++	bool ap_led_registered;
++#endif
++
+ 	/* HCI related data, keep last */
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+--- a/drivers/net/wireless/realtek/rtw89/fw.c
++++ b/drivers/net/wireless/realtek/rtw89/fw.c
+@@ -1082,7 +1082,7 @@ normal_done:
+ 		return ret;
+ 
+ 	/* It still works if wowlan firmware isn't existing. */
+-	__rtw89_fw_recognize(rtwdev, wowlan_fw_type, false);
++	__rtw89_fw_recognize(rtwdev, wowlan_fw_type, rtw89_is_ap_fw(rtwdev));
+ 
+ 	/* It still works if log format file isn't existing. */
+ 	__rtw89_fw_recognize(rtwdev, RTW89_FW_LOGFMT, true);

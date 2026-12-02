@@ -338,6 +338,13 @@ static int rtl_ni_open(struct net_device *dev)
 		mutex_lock(&ni->lock);
 		rtl_ni_port_serdes_apply(port, port->interface);
 		rtl_ni_p6_mac_config(ni);
+		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM,
+			   RTL_NI_XGE_MAC_CFG_COM_CLR_ON_RD |
+			   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN,
+			   RTL_NI_XGE_MAC_CFG_COM_RT_MIB_EN);
+		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_RX, XGE_RX_CLEAR, XGE_RX_INIT);
+		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_TX, XGE_TX_INIT, XGE_TX_INIT);
+		rtl_ni_write(ni, RTL_NI_GLB_INTF_RST_CONFIG, 0);
 		rtl_ni_p6_iface_select(ni);
 		phy_reset(port->serdes);
 		mutex_unlock(&ni->lock);

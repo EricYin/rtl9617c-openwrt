@@ -223,8 +223,9 @@ static int l2fe_arb_non_known_map_set(struct rtl9617c_ni *ni, u8 unkwn_idx,
 
 /* Deterministic L2TE pkt_type slot (0..14; slot 15 is OEM unlimited default):
  * 15 slots = 5 ports x 3 flood types (UUC, UMC, BC).
- * - Boards with XGE6 (e.g. PT1500-H10: ports 1,2,3,6): map {0,1,2,3,6}
- * - Boards without XGE6 (e.g. TYFZA1: ports 0,1,2,4 / 4GE: 0..3): map {0..4}
+ * - PT1500-H10 (ports 1,2,3,6): map {0,1,2,3,6}
+ * - TYFZA1 FTTR (ports 0,1,2,4,6): map {0,1,2,4,6}
+ * - Boards without XGE6 (4GE: 0..3 / 0,1,2,4): map {0..4}
  */
 static int l2_port_to_unkwn_idx(unsigned int port)
 {
@@ -239,8 +240,14 @@ static int l2_storm_slot_id(struct rtl9617c_ni *ni, unsigned int port,
 			    unsigned int fwd_type)
 {
 	static const s8 pslot_p6[7] = { 4, 0, 1, 2, -1, -1, 3 };
+	static const s8 pslot_p4_p6[7] = { 0, 1, 2, -1, 4, -1, 3 };
 	static const s8 pslot_ge[7] = { 0, 1, 2, 3, 4, -1, -1 };
-	const s8 *pslot = ni->ports[RTL_NI_PORT_P6] ? pslot_p6 : pslot_ge;
+	const s8 *pslot;
+
+	if (ni->ports[RTL_NI_PORT_P6])
+		pslot = (ni->ports[4] && !ni->ports[3]) ? pslot_p4_p6 : pslot_p6;
+	else
+		pslot = pslot_ge;
 
 	if (port > 6 || pslot[port] < 0 || fwd_type < 1 || fwd_type > 3)
 		return -EINVAL;

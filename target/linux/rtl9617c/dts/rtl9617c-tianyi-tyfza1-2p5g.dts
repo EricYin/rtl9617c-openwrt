@@ -231,7 +231,18 @@
 			label = "lan1";
 			phy-mode = "2500base-x";
 			phy-handle = <&phy_2p5g>;
-			phys = <&serdes>;
+			phys = <&serdes_p4>;
+		};
+		port@6 {
+			reg = <6>;
+			label = "fttr0";
+			phy-mode = "2500base-x";
+			phys = <&serdes_p6>;
+
+			fixed-link {
+				speed = <2500>;
+				full-duplex;
+			};
 		};
 	};
 };
@@ -389,6 +400,29 @@
 
 &serdes {
 	status = "okay";
+};
+
+&serdes_p6 {
+	realtek,sds-cane-fpga;
+};
+
+&soc {
+	cane_fpga: cane-fpga@4f4329600 {
+		compatible = "realtek,cane-fttr-fpga";
+		reg = <4 0xf4329600 0 0x100>;
+		reg-names = "spi";
+		clocks = <&apb_clk>;
+		pinctrl-names = "spi";
+		pinctrl-0 = <&spi0_pins>;
+		mdio-bus = <&mdio>;
+		mdio-addr = <0x0f>;
+		enable-gpios = <&gpio_bank3 9 GPIO_ACTIVE_HIGH>;
+		init-b-gpios = <&gpio_bank4 8 GPIO_ACTIVE_HIGH>;
+		done-gpios = <&gpio_bank4 9 GPIO_ACTIVE_HIGH>;
+		prog-b-gpios = <&gpio_bank4 10 GPIO_ACTIVE_HIGH>;
+		nvmem-cells = <&fpga_image>, <&bosa_olt_calibration>;
+		nvmem-cell-names = "bitstream", "calibration";
+	};
 };
 
 &uart0 {

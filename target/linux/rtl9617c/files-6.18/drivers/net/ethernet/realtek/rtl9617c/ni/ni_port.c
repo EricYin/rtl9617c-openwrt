@@ -169,27 +169,32 @@ static int rtl_ni_port_set_interface(struct rtl9617c_ni_port *port,
 
 int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 {
-	struct rtl9617c_ni_port *port = NULL;
+	struct rtl9617c_ni_port *port;
+	bool has_serdes = false;
 	unsigned int id;
 	int ret = 0;
 
-	for (id = 0; id < RTL_NI_PORTS; id++) {
-		if (ni->ports[id] && ni->ports[id]->serdes) {
-			port = ni->ports[id];
-			break;
-		}
-	}
-	if (!port || ni->serdes_ready)
+	if (ni->serdes_ready)
 		return 0;
 
-	if (!ni->serdes_on) {
-		ret = phy_power_on(port->serdes);
-		if (ret) {
-			dev_warn(ni->dev, "serdes power on failed: %d\n", ret);
-			return ret;
+	for (id = 0; id < RTL_NI_PORTS; id++) {
+		port = ni->ports[id];
+		if (!port || !port->serdes)
+			continue;
+		has_serdes = true;
+		if (!port->serdes_on) {
+			ret = phy_power_on(port->serdes);
+			if (ret) {
+				dev_warn(ni->dev, "%s serdes power on failed: %d\n",
+					 port->dev->name, ret);
+				return ret;
+			}
+			port->serdes_on = true;
+			ni->serdes_on = true;
 		}
-		ni->serdes_on = true;
 	}
+	if (!has_serdes)
+		return 0;
 
 	writel(readl(ni->reset) | GLB_RESET_QXGMII, ni->reset);
 	msleep(50);
@@ -206,6 +211,7 @@ int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 	}
 
 	if (ni->ports[RTL_NI_PORT_P6]) {
+		port = ni->ports[RTL_NI_PORT_P6];
 		rtl_ni_p6_mac_config(ni);
 		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM,
 			   RTL_NI_XGE_MAC_CFG_COM_CLR_ON_RD |
@@ -215,6 +221,8 @@ int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 		rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_TX, XGE_TX_INIT, XGE_TX_INIT);
 		rtl_ni_write(ni, RTL_NI_GLB_INTF_RST_CONFIG, 0);
 		rtl_ni_p6_iface_select(ni);
+		if (port->fixed_link && port->serdes)
+			phy_reset(port->serdes);
 	}
 
 	ni->serdes_ready = !ret;
@@ -318,11 +326,22 @@ static int rtl_ni_open(struct net_device *dev)
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	struct rtl9617c_ni *ni = port->ni;
 	unsigned int id = port->id;
+	bool p6_resync = id == RTL_NI_PORT_P6 && port->fixed_link &&
+			 port->serdes && READ_ONCE(ni->serdes_ready);
 	int ret;
 
 	ret = rtl_ni_engine_get(ni);
 	if (ret)
 		return ret;
+
+	if (p6_resync) {
+		mutex_lock(&ni->lock);
+		rtl_ni_port_serdes_apply(port, port->interface);
+		rtl_ni_p6_mac_config(ni);
+		rtl_ni_p6_iface_select(ni);
+		phy_reset(port->serdes);
+		mutex_unlock(&ni->lock);
+	}
 
 	if (rtl_ni_is_ge(id)) {
 		rtl_ni_rmw(ni, RTL_NI_GLB_INTF_RST_CONFIG,
@@ -684,10 +703,22 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 	WRITE_ONCE(ni->ports[port->id], NULL);
 	RCU_INIT_POINTER(ni->rx_dev[port->id], NULL);
 	synchronize_net();
-	if (port->serdes && ni->serdes_on) {
+	if (port->serdes && port->serdes_on) {
+		unsigned int i;
+		bool any_on = false;
+
 		phy_power_off(port->serdes);
-		ni->serdes_on = false;
-		ni->serdes_ready = false;
+		port->serdes_on = false;
+		for (i = 0; i < RTL_NI_PORTS; i++) {
+			if (ni->ports[i] && ni->ports[i]->serdes_on) {
+				any_on = true;
+				break;
+			}
+		}
+		if (!any_on) {
+			ni->serdes_on = false;
+			ni->serdes_ready = false;
+		}
 	}
 	if (port->phylink) {
 		rtnl_lock();
@@ -818,6 +849,7 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 	if (ret)
 		goto err;
 
+	port->fixed_link = of_phy_is_fixed_link(np);
 	port->serdes = devm_of_phy_optional_get(ni->dev, np, NULL);
 	if (IS_ERR(port->serdes)) {
 		ret = PTR_ERR(port->serdes);
@@ -827,7 +859,7 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 
 	if (port->serdes) {
 		for (i = 0; i < RTL_NI_PORTS; i++) {
-			if (ni->ports[i] && ni->ports[i]->serdes) {
+			if (ni->ports[i] && ni->ports[i]->serdes == port->serdes) {
 				dev_warn(ni->dev,
 					 "%s and %s share the serdes lane\n",
 					 ni->ports[i]->dev->name, dev->name);

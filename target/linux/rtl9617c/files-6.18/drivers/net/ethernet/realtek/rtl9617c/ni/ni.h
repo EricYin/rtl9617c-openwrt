@@ -309,6 +309,8 @@ struct rtl9617c_ni_port {
 	unsigned int id;
 	u8 mac_offset;
 	bool registered;
+	bool serdes_on;
+	bool fixed_link;
 };
 
 struct rtl9617c_ni {

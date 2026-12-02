@@ -382,6 +382,10 @@
 								reg = <0x4800 0x400>;
 							};
 
+							fpga_ciphertext: fpga-ciphertext@4c00 {
+								reg = <0x4c00 0x80>;
+							};
+
 							fpga_image: fpga-image@10000 {
 								reg = <0x10000 0x7e0000>;
 							};
@@ -420,8 +424,8 @@
 		init-b-gpios = <&gpio_bank4 8 GPIO_ACTIVE_HIGH>;
 		done-gpios = <&gpio_bank4 9 GPIO_ACTIVE_HIGH>;
 		prog-b-gpios = <&gpio_bank4 10 GPIO_ACTIVE_HIGH>;
-		nvmem-cells = <&fpga_image>, <&bosa_olt_calibration>;
-		nvmem-cell-names = "bitstream", "calibration";
+		nvmem-cells = <&fpga_image>, <&bosa_olt_calibration>, <&fpga_ciphertext>;
+		nvmem-cell-names = "bitstream", "calibration", "ciphertext";
 	};
 };
 

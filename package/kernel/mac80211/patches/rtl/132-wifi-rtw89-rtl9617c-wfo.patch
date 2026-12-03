@@ -221,7 +221,16 @@
  	ieee80211_schedule_txq(hw, txq);
  	queue_work(rtwdev->txq_wq, &rtwdev->txq_work);
  }
-@@ -287,6 +294,7 @@
+@@ -240,6 +247,8 @@
+ 	rtwdev->pure_monitor_mode_vif = vif->type == NL80211_IFTYPE_MONITOR ?
+ 					rtwvif : NULL;
+ 	rtw89_recalc_lps(rtwdev);
++	if (vif->type == NL80211_IFTYPE_STATION)
++		rtw89_wfo_vif_up(rtwdev, vif);
+ 	return 0;
+ 
+ unset_link:
+@@ -287,6 +296,7 @@
  	rtw89_core_recalc_txpwr(rtwdev);
  	rtw89_recalc_lps(rtwdev);
  	rtw89_enter_ips_by_hwflags(rtwdev);
@@ -349,7 +358,7 @@
  
  static int rtw89_ops_sta_state(struct ieee80211_hw *hw,
  			       struct ieee80211_vif *vif,
-@@ -994,10 +1062,14 @@
+@@ -994,13 +1062,18 @@
  			rtw89_err(rtwdev, "failed to add key to sec cam\n");
  			return ret;
  		}
@@ -364,7 +373,12 @@
  		flush_work(&rtwdev->txq_work);
  		rtw89_hci_flush_queues(rtwdev, BIT(rtwdev->hw->queues) - 1,
  				       false);
-@@ -1028,8 +1100,13 @@
+-		rtw89_mac_flush_txq(rtwdev, BIT(rtwdev->hw->queues) - 1, false);
++		if (!rtw89_wfo_active(rtwdev))
++			rtw89_mac_flush_txq(rtwdev, BIT(rtwdev->hw->queues) - 1, false);
+ 		ret = rtw89_cam_sec_key_del(rtwdev, vif, sta, key, true);
+ 		if (ret) {
+@@ -1028,8 +1101,13 @@
  	lockdep_assert_wiphy(rtwdev->hw->wiphy);
  
  	switch (params->action) {
@@ -388,7 +402,7 @@
  	return 0;
  }
  
-@@ -1117,6 +1196,7 @@
+@@ -1117,10 +1198,11 @@
  	lockdep_assert_wiphy(hw->wiphy);
  
  	rtw89_leave_lps(rtwdev);
@@ -396,6 +410,11 @@
  	rtw89_hci_flush_queues(rtwdev, queues, drop);
  
  	if (drop && !RTW89_CHK_FW_FEATURE(NO_PACKET_DROP, &rtwdev->fw))
+ 		__rtw89_drop_packets(rtwdev, vif);
+-	else
++	else if (!(rtw89_wfo_active(rtwdev) && vif))
+ 		rtw89_mac_flush_txq(rtwdev, queues, drop);
+ }
 @@ -2072,7 +2152,17 @@
  	return 0;
  }
@@ -534,6 +553,28 @@
  }
  
  static void rtw89_phy_c2h_ra_rpt_iter(void *data, struct ieee80211_sta *sta)
+--- a/drivers/net/wireless/realtek/rtw89/ps.c
++++ b/drivers/net/wireless/realtek/rtw89/ps.c
+@@ -13,6 +13,7 @@
+ #include "reg.h"
+ #include "ser.h"
+ #include "util.h"
++#include "wfo.h"
+ 
+ static int rtw89_fw_receive_lps_h2c_check(struct rtw89_dev *rtwdev, u8 macid)
+ {
+@@ -237,8 +238,9 @@
+ 	struct rtw89_hal *hal = &rtwdev->hal;
+ 	unsigned int link_id;
+ 
+-	if (hal->disabled_dm_bitmap & BIT(RTW89_DM_INACTIVE_PS)) {
+-		rtw89_debug(rtwdev, RTW89_DBG_PS, "skip enter IPS due to disabled_dm\n");
++	if ((hal->disabled_dm_bitmap & BIT(RTW89_DM_INACTIVE_PS)) ||
++	    rtw89_wfo_active(rtwdev)) {
++		rtw89_debug(rtwdev, RTW89_DBG_PS, "skip enter IPS due to disabled_dm or active WFO\n");
+ 		return;
+ 	}
+ 
 --- a/drivers/net/wireless/realtek/rtw89/ser.c	2026-11-30 19:20:57.800420473 +0800
 +++ b/drivers/net/wireless/realtek/rtw89/ser.c	2026-11-30 19:24:34.120122726 +0800
 @@ -12,6 +12,7 @@

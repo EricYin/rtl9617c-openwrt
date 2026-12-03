@@ -76,8 +76,28 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	if (!pon->xgpon_enabled)
+	if (!pon->xgpon_enabled) {
+		if (!pon->xgpon_auto_recover ||
+		    (pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON))
+			goto unlock;
+		mutex_unlock(&pon->lock);
+		ret = rtl_pon_xgpon_prepare_locked(pon);
+		if (!ret)
+			ret = rtl_pon_pdc_configure_locked(pon);
+		if (!ret)
+			ret = rtl_pon_puc_configure_locked(pon);
+		if (!ret)
+			ret = rtl_pon_xgpon_activation_locked(pon, true);
+		mutex_lock(&pon->lock);
+		if (ret) {
+			pon->xgpon_auto_recover = true;
+			pon->xgpon_activation_error = ret;
+			if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON)
+				schedule_delayed_work(&pon->xgpon_health_work,
+						      msecs_to_jiffies(5000));
+		}
 		goto unlock;
+	}
 	if (pon->xgpon_rogue_pending) {
 		pon->xgpon_rogue_pending = false;
 		rtl_pon_dying_gasp_stop(pon);
@@ -146,15 +166,7 @@ reschedule:
 	schedule_delayed_work(&pon->xgpon_health_work, msecs_to_jiffies(100));
 	goto unlock;
 stop:
-	pon->xgpon_activation_error = ret;
-	pon->xgpon_enabled = false;
-	rtl_pon_dying_gasp_stop(pon);
-	pon->mac_prepared = false;
-	rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
-	rtl_pon_update(pon->serdes_init, BIT(4), 0);
-	gpiod_set_value_cansleep(pon->tx_disable, 1);
-	netif_carrier_off(pon->omci_device);
-	rtl_pon_itu_carrier(pon);
+	rtl_xgpon_halt_locked(pon, ret);
 unlock:
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);

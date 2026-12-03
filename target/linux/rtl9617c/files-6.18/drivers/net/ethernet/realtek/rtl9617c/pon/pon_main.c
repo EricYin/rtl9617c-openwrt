@@ -409,6 +409,9 @@ static void rtl9617c_pon_shutdown(struct platform_device *pdev)
 	int ret;
 
 	mutex_lock(&pon->control_lock);
+	mutex_lock(&pon->lock);
+	pon->xgpon_auto_recover = false;
+	mutex_unlock(&pon->lock);
 	ret = rtl_pon_stop_locked(pon);
 	if (ret)
 		dev_err(pon->dev, "PON forwarding cleanup failed during shutdown: %d\n", ret);

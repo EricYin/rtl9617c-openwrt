@@ -141,6 +141,8 @@ int rtl_pon_serdes_restart_locked(struct rtl9617c_pon *pon)
 	pon->sync_result = readl_poll_timeout(pon->mac + PSDS_STATUS, pon->serdes_status,
 		(pon->serdes_status & 0x8c01) == 0x8c00, 1000, 1000000);
 	pon->rx_synced = (pon->serdes_status & PSDS_SYNC_MASK) == PSDS_SYNC_GOAL;
+	if (!rtl_pon_mode_is_epon(pon->mode) && pon->rx_synced)
+		rtl_pon_update(pon->epon_control, BIT(0), 0);
 	return 0;
 }
 
@@ -152,7 +154,8 @@ static void rtl_pon_serdes_work(struct work_struct *work)
 	pon->serdes_status = readl(pon->mac + PSDS_STATUS);
 	if ((pon->serdes_status & PSDS_SYNC_MASK) == PSDS_SYNC_GOAL) {
 		/* Complete the original ITU handoff when initial LOS delayed sync. */
-		if (!rtl_pon_mode_is_epon(pon->mode) && !pon->rx_synced)
+		if (!rtl_pon_mode_is_epon(pon->mode) &&
+		    (!pon->rx_synced || (readl(pon->epon_control) & BIT(0))))
 			rtl_pon_update(pon->epon_control, BIT(0), 0);
 		if (!pon->rx_synced)
 			dev_info(pon->dev, "%s SerDes RX clocks synchronized\n", rtl_pon_mode_name(pon->mode));
@@ -211,6 +214,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	}
 	cancel_delayed_work_sync(&pon->serdes_work);
 	mutex_lock(&pon->lock);
+	pon->xgpon_auto_recover = false;
 	pon->serdes_configured = false;
 	pon->gearbox_ready = false;
 	pon->rx_synced = false;

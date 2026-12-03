@@ -4,6 +4,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/netdevice.h>
 #include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -180,6 +181,24 @@ static void rtl_xgpon_random_load(const struct rtl_dq_io *io, unsigned int seed)
 }
 
 
+static void rtl_xgpon_restore_gate(struct rtl9617c_pon *pon,
+				   const struct rtl_xgtc_puc_saved *saved,
+				   bool force_active)
+{
+	const struct rtl_dq_io io = {pon, rtl_xgpon_read, rtl_xgpon_write, rtl_xgpon_indirect};
+	u32 burst = force_active ? BIT(4) : saved->burst;
+
+	rtl_pon_update(pon->mac + RTL_XGTC_4600, BIT(2), saved->laser);
+	writel(saved->to1, pon->mac + RTL_XGTC_4D0C);
+	writel(saved->to2, pon->mac + RTL_XGTC_4D10);
+	writel(saved->mac & ~BIT(31), pon->mac + RTL_XGTC_4004);
+	if (force_active)
+		rtl_xgpon_active(&io, true, pon->mode == RTL_PON_XGSPON);
+	if (burst)
+		udelay(500);
+	rtl_pon_update(pon->serdes_init, BIT(4), burst);
+}
+
 int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 {
 	const struct rtl_dq_io io = {pon, rtl_xgpon_read, rtl_xgpon_write, rtl_xgpon_indirect};
@@ -235,16 +254,18 @@ int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 	gpon = readl(pon->gpon_control) & ~7U;
 	writel(gpon, pon->gpon_control);
 	writel(control, pon->control);
-	msleep(1);
+	msleep(phy ? 1 : 20);
 	if (phy) {
 		ret = rtl_pon_serdes_restart_locked(pon);
 		pon->serdes_error = ret;
-		if (ret)
-			goto ungate;
 	}
-	writel(gpon | 5, pon->gpon_control);
+	writel(gpon | 7, pon->gpon_control);
 	writel(control | 0x300, pon->control);
-	msleep(1);
+	msleep(10);
+	writel(gpon | 5, pon->gpon_control);
+	msleep(10);
+	if (ret)
+		goto ungate;
 	rtl_xgpon_mac_parameters(&io, pon->mode == RTL_PON_XGSPON);
 	rtl_xgpon_identity(&io, pon->xgpon_serial, pon->xgpon_registration);
 	pon->mac_prepared = true;
@@ -275,16 +296,14 @@ int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 	writel(BIT(5), pon->mac + RTL_XGTC_411C);
 	writel(BIT(0) | BIT(2) | BIT(4), pon->mac + RTL_XGTC_400C);
 	rtl_pon_update(pon->top_irq + 4, BIT(0), BIT(0));
-	rtl_pon_update(pon->mac + RTL_XGTC_4600, BIT(2), saved->puc.laser);
-	writel(saved->puc.to1, pon->mac + RTL_XGTC_4D0C);
-	writel(saved->puc.to2, pon->mac + RTL_XGTC_4D10);
-	writel(saved->puc.mac, pon->mac + RTL_XGTC_4004);
-	if (saved->puc.burst)
-		udelay(500);
-	rtl_pon_update(pon->serdes_init, BIT(4), saved->puc.burst);
+	rtl_xgpon_restore_gate(pon, &saved->puc, true);
 	pon->xgpon_enabled = true;
 	pon->xgpon_last_state = readl(pon->mac + RTL_XGTC_4D30) & 7;
+	if (pon->xgpon_last_state != 5 && !pon->xgpon_rogue_pending)
+		gpiod_set_value_cansleep(pon->tx_disable, 0);
 	pon->xgpon_health_state = ~0U;
+	pon->xgpon_health_at = jiffies + HZ;
+	pon->xgpon_watchdog_armed = false;
 	pon->xgpon_pending_valid = false;
 	pon->xgpon_mac_resets++;
 ungate:
@@ -296,6 +315,32 @@ free:
 	return ret;
 }
 
+
+void rtl_xgpon_halt_locked(struct rtl9617c_pon *pon, int error)
+{
+	const struct rtl_dq_io io = {pon, rtl_xgpon_read, rtl_xgpon_write, rtl_xgpon_indirect};
+
+	lockdep_assert_held(&pon->control_lock);
+	lockdep_assert_held(&pon->lock);
+	pon->xgpon_activation_error = error;
+	pon->xgpon_enabled = false;
+	pon->xgpon_recover = false;
+	pon->xgpon_recovery_phase = 0;
+	pon->xgpon_recovery_retries = 0;
+	pon->xgpon_watchdog_armed = false;
+	cancel_delayed_work(&pon->xgpon_recovery_work);
+	rtl_pon_dying_gasp_stop(pon);
+	pon->mac_prepared = false;
+	rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
+	rtl_pon_update(pon->serdes_init, BIT(4), 0);
+	gpiod_set_value_cansleep(pon->tx_disable, 1);
+	if (pon->omci_device)
+		netif_carrier_off(pon->omci_device);
+	rtl_pon_itu_carrier(pon);
+	if (pon->xgpon_auto_recover &&
+	    (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON))
+		schedule_delayed_work(&pon->xgpon_health_work, msecs_to_jiffies(2000));
+}
 
 void rtl_pon_xgpon_recovery(struct work_struct *work)
 {
@@ -309,11 +354,14 @@ void rtl_pon_xgpon_recovery(struct work_struct *work)
 		     (u32)pon->xgpon_recovery_phase, 0);
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	if (!pon->xgpon_recover) goto unlock;
+	if (!pon->xgpon_recover ||
+	    (pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON))
+		goto unlock;
 	if (!pon->xgpon_recovery_phase) {
 		status = readl(pon->mac + RTL_XGTC_4D30) & 7;
 		if (status == 3 || status == 4) {
 			pon->xgpon_recover = false;
+			pon->xgpon_recovery_retries = 0;
 			goto unlock;
 		}
 		if (pon->xgpon_restore_pending) {
@@ -342,11 +390,11 @@ void rtl_pon_xgpon_recovery(struct work_struct *work)
 	}
 	if (pon->xgpon_recovery_phase == 2) {
 		for (unsigned int index = 0; index < 32; index++) {
-			ret = readl_poll_timeout(pon->mac + RTL_XGTC_4004, status, !(status & BIT(31)), 0, 100000);
+			ret = readl_poll_timeout(pon->mac + RTL_XGTC_4004, status, !(status & BIT(31)), 10, 150000);
 			if (ret) goto retry;
 			rtl_pon_update(pon->mac + RTL_XGTC_4004, GENMASK(28, 24) | GENMASK(11, 8) | BIT(31),
 				(index << 24) | BIT(31));
-			ret = readl_poll_timeout(pon->mac + RTL_XGTC_4004, status, !(status & BIT(31)), 0, 100000);
+			ret = readl_poll_timeout(pon->mac + RTL_XGTC_4004, status, !(status & BIT(31)), 10, 150000);
 			if (ret) goto retry;
 		}
 		rtl_pon_update(pon->control, BIT(8), 0);
@@ -359,15 +407,29 @@ void rtl_pon_xgpon_recovery(struct work_struct *work)
 	}
 	ret = rtl_xgtc_puc_restore(&io, saved);
 	if (ret) goto retry;
-	rtl_pon_update(pon->mac + RTL_XGTC_4600, BIT(2), saved->laser);
-	writel(saved->to1, pon->mac + RTL_XGTC_4D0C);
-	writel(saved->to2, pon->mac + RTL_XGTC_4D10);
-	writel(saved->mac, pon->mac + RTL_XGTC_4004);
-	if (saved->burst) udelay(500);
-	rtl_pon_update(pon->serdes_init, BIT(4), saved->burst);
+	rtl_xgpon_restore_gate(pon, saved, false);
 	rtl9617c_ni_pon_gate(pon->ni_dev, saved->ni_enable);
 	pon->xgpon_recovery_phase = 0;
+	pon->xgpon_recovery_retries = 0;
 retry:
+	if (ret && ++pon->xgpon_recovery_retries >= 2) {
+		dev_warn(pon->dev,
+			 "XGTC recovery stalled at phase %u (%d); escalating to MAC restart\n",
+			 pon->xgpon_recovery_phase, ret);
+		rtl_xgpon_restore_gate(pon, saved, false);
+		rtl9617c_ni_pon_gate(pon->ni_dev, saved->ni_enable);
+		pon->xgpon_recovery_phase = 0;
+		pon->xgpon_recover = false;
+		pon->xgpon_recovery_retries = 0;
+		ret = rtl_xgpon_mac_restart_locked(pon, true);
+		pon->xgpon_activation_error = ret;
+		if (ret)
+			rtl_xgpon_halt_locked(pon, ret);
+		else
+			mod_delayed_work(system_wq, &pon->xgpon_health_work,
+					 msecs_to_jiffies(100));
+		goto unlock;
+	}
 	pon->xgpon_recover = !!ret;
 	pon->xgpon_activation_error = ret;
 	if (ret) schedule_delayed_work(&pon->xgpon_recovery_work, HZ);

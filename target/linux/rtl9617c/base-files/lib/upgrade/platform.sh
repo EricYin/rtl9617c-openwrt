@@ -9,6 +9,7 @@ platform_check_image() {
 
 	case "$board" in
 	youhua,pt1500-h10-2p5g|\
+	youhua,pt1500-h01-2p5g|\
 	tianyi,tyfza1-2p5g)
 		fit_check_image "$1"
 		return $?
@@ -25,6 +26,7 @@ platform_do_upgrade() {
 
 	case "$board" in
 	youhua,pt1500-h10-2p5g|\
+	youhua,pt1500-h01-2p5g|\
 	tianyi,tyfza1-2p5g)
 		fit_do_upgrade "$1"
 		;;

@@ -38,6 +38,8 @@ int rtl_ni_qos_setup_tc(struct rtl9617c_ni_port *port, enum tc_setup_type type,
 struct tc_ets_qopt_offload;
 int rtl_ni_qos_ets_to_weights(const struct tc_ets_qopt_offload *qopt,
 			      u8 weights[8]);
+struct dentry;
+void rtl_ni_qos_debugfs_init(struct rtl9617c_ni *ni, struct dentry *dir);
 
 /* IEEE 1588 PTP PHC & hardware timestamping (implemented in ni_ptp.c) */
 void rtl_ni_ptp_init_dev(struct rtl9617c_ni *ni, struct device *dev);

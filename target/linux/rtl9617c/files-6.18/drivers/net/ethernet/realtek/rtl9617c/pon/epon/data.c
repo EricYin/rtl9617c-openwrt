@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* EPON business netdev: transmit path, address handling and TC offload hook. */
 #include <linux/etherdevice.h>
+#include <linux/math64.h>
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
 #include <linux/rtnetlink.h>
 #include <net/pkt_cls.h>
+#include <net/pkt_sched.h>
 #include "pon/pon.h"
 #include "pon/pon_priv.h"
 #include "rtl9617c_ni.h"
@@ -89,33 +91,103 @@ static int rtl_data_setup_tc(struct net_device *dev, enum tc_setup_type type, vo
 {
 	struct rtl_oam_port *port = netdev_priv(dev);
 
+	if (type == TC_SETUP_QDISC_TBF) {
+		struct tc_tbf_qopt_offload *tbf = data;
+		u64 kbps;
+		int ret = 0;
+
+		if (!tbf || tbf->parent != TC_H_ROOT || port->llid >= 32)
+			return -EOPNOTSUPP;
+		mutex_lock(&port->pon->lock);
+		switch (tbf->command) {
+		case TC_TBF_REPLACE:
+			kbps = max_t(u64,
+				     div_u64(tbf->replace_params.rate.rate_bytes_ps * 8ULL,
+					     1000ULL),
+				     1ULL);
+			ret = rtl_puc_aggregate_shaper_set(port->pon, true, kbps,
+							   tbf->replace_params.max_size);
+			if (!ret)
+				port->tbf_handle = tbf->handle;
+			break;
+		case TC_TBF_DESTROY:
+			if (port->tbf_handle != tbf->handle)
+				break;
+			port->tbf_handle = 0;
+			ret = rtl_puc_aggregate_shaper_set(port->pon, false, 0, 0);
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		mutex_unlock(&port->pon->lock);
+		return ret;
+	}
+
 	if (type == TC_SETUP_QDISC_ETS) {
 		const struct rtl_dq_io io = {
 			port->pon, rtl_puc_bp_read, rtl_puc_bp_write,
 			rtl_puc_bp_access
 		};
 		struct tc_ets_qopt_offload *ets = data;
-		u8 weights[8];
-		int ret;
+		u8 weights[8] = { };
+		int ret = 0;
 
-		if (!ets || ets->parent != TC_H_ROOT)
+		if (!ets || port->llid >= 32)
 			return -EOPNOTSUPP;
-		ret = rtl9617c_ni_ets_to_weights(ets, weights);
-		if (ret)
-			return ret;
 		mutex_lock(&port->pon->lock);
-		if (port->pon->gpon_drain.phase || port->pon->xgpon_recovery_phase) {
-			ret = -EBUSY;
-		} else if (!port->pon->puc_configured || port->llid >= 32) {
-			ret = -EOPNOTSUPP;
-		} else {
-			u32 en_mask = rtl_pon_rd(port->pon,
-						 VALID_VOQ0 - (port->llid / 4) * 4);
-			unsigned int enabled = (en_mask >> ((port->llid % 4) * 8)) & 0xffU;
+		switch (ets->command) {
+		case TC_ETS_REPLACE:
+			if (ets->parent != TC_H_ROOT &&
+			    (!port->tbf_handle ||
+			     ets->parent != TC_H_MAKE(port->tbf_handle, 1))) {
+				ret = -EOPNOTSUPP;
+				break;
+			}
+			ret = rtl9617c_ni_ets_to_weights(ets, weights);
+			if (ret)
+				break;
+			if (port->pon->gpon_drain.phase ||
+			    port->pon->xgpon_recovery_phase) {
+				ret = -EBUSY;
+			} else if (!port->pon->puc_configured) {
+				ret = -EOPNOTSUPP;
+			} else {
+				u32 en_mask = rtl_pon_rd(port->pon,
+							 VALID_VOQ0 - (port->llid / 4) * 4);
+				unsigned int enabled = (en_mask >> ((port->llid % 4) * 8)) & 0xffU;
 
-			ret = rtl_itu_puc_schedule(&io, port->llid,
-						   enabled ? enabled : 0xffU,
-						   weights);
+				ret = rtl_itu_puc_schedule(&io, port->llid,
+							   enabled ? enabled : 0xffU,
+							   weights);
+				if (!ret) {
+					port->ets_handle = ets->handle;
+					port->ets_parent = ets->parent;
+				}
+			}
+			break;
+		case TC_ETS_DESTROY:
+			if (!port->ets_handle ||
+			    ets->handle != port->ets_handle ||
+			    ets->parent != port->ets_parent)
+				break;
+			port->ets_handle = 0;
+			port->ets_parent = 0;
+			if (!port->pon->gpon_drain.phase &&
+			    !port->pon->xgpon_recovery_phase &&
+			    port->pon->puc_configured) {
+				u32 en_mask = rtl_pon_rd(port->pon,
+							 VALID_VOQ0 - (port->llid / 4) * 4);
+				unsigned int enabled = (en_mask >> ((port->llid % 4) * 8)) & 0xffU;
+
+				ret = rtl_itu_puc_schedule(&io, port->llid,
+							   enabled ? enabled : 0xffU,
+							   weights);
+			}
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+			break;
 		}
 		mutex_unlock(&port->pon->lock);
 		return ret;

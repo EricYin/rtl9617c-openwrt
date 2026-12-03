@@ -172,6 +172,8 @@ struct rtl9617c_pon {
 	int pdc_error;
 	bool puc_configured;
 	int puc_error;
+	bool puc_agr_en;
+	u32 puc_agr_kbps;
 	struct rtl9617c_ni_endpoint oam_endpoint;
 	struct sock *oam_netlink;
 	struct net_device __rcu *oam_devices[32];

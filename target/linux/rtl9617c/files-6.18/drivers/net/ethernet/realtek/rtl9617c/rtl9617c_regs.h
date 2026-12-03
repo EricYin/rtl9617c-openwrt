@@ -159,12 +159,17 @@
 #define RTL_L2TM_ES_VOQ3_0_W(idx)	(0x2308 + 12 * (idx))
 #define RTL_L2TM_ES_VOQ7_4_W(idx)	(0x230c + 12 * (idx))
 
-/* L2TE Port Policer & Shaper */
+/* L2TE Global, Port Policer & Shaper */
+#define RTL_L2TE_GLB_CTRL		0x2404
+#define RTL_L2TE_GLB_POLICER_EN		BIT(0)
+#define RTL_L2TE_GLB_SHAPER_EN		BIT(1)
 #define RTL_L2TE_POL_PORT_CTRL0(p)	(0x255c + 4 * (p))
 #define RTL_L2TE_POL_PORT_ACCESS	0x259c
 #define RTL_L2TE_POL_PORT_DATA2		0x25a0
 #define RTL_L2TE_POL_PORT_DATA1		0x25a4
 #define RTL_L2TE_POL_PORT_DATA0		0x25a8
+#define RTL_L2TE_SHP_IPG_CFG		0x2700
+#define RTL_L2TE_SHP_PORT_IPG_SEL	0x2704
 #define RTL_L2TE_SHP_PORT_ACCESS	0x2718
 #define RTL_L2TE_SHP_PORT_DATA1		0x271c
 #define RTL_L2TE_SHP_PORT_DATA0		0x2720
@@ -264,7 +269,14 @@
 
 /* TE (Traffic Engine) */
 #define RTL_TE_GLB_CTRL			0x9004
+#define RTL_TE_GLB_POLICER_EN		BIT(0)
+#define RTL_TE_GLB_SHAPER_EN		BIT(1)
 #define RTL_TE_GLB_TAILDROP_EN		BIT(2)
+#define RTL_L3TE_SHP_IPG_CFG		0x9300
+#define RTL_L3TE_SHP_PORT_IPG_SEL	0x9304
+#define RTL_L3TE_SHP_PORT_ACCESS	0x9310
+#define RTL_L3TE_SHP_PORT_DATA1		0x9314
+#define RTL_L3TE_SHP_PORT_DATA0		0x9318
 #define RTL_TE_CB_CTRL			0x950c
 #define RTL_TE_CB_SCAN_EN		BIT(31)
 #define RTL_TE_CB_EQ_PROFILE_THRSH(n)	(0x9560 + (n) * 4)

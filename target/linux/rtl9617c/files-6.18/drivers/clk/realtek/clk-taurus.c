@@ -572,7 +572,18 @@ static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
 	void __iomem *cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
 	void __iomem *cpll0_reg = cpud->reg + TAURUS_REG_CPLL0;
 	unsigned long flags;
-	u32 v;
+	u32 v, cur_cpll0, cur_divn, cur_prediv;
+	bool same_pll;
+
+	spin_lock_irqsave(cpud->lock, flags);
+	cur_cpll0 = readl(cpll0_reg);
+	spin_unlock_irqrestore(cpud->lock, flags);
+
+	cur_divn = (cur_cpll0 & clk_mask(TAURUS_DIVN_WIDTH)) + TAURUS_DIVN_BASE;
+	cur_prediv = ((cur_cpll0 >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH)) +
+		     TAURUS_PREDIV_BASE;
+	same_pll = cur_divn == divn && cur_prediv == prediv &&
+		   ((cur_cpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH));
 
 	spin_lock_irqsave(cpud->lock, flags);
 	v = readl(cplldiv_reg);
@@ -585,36 +596,44 @@ static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
 	if (!(v & BIT(TAURUS_CPLLDIV_CF_SEL)))
 		return -EIO;
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cpll0_reg);
-	v &= ~(clk_mask(TAURUS_CPLL_RSTB_WIDTH) << TAURUS_CPLL_RSTB_SHIFT);
-	writel(v, cpll0_reg);
-	readl(cpll0_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
-	udelay(TAURUS_DELAY_PLL_FOR_RESET);
+	if (!same_pll) {
+		spin_lock_irqsave(cpud->lock, flags);
+		v = readl(cpll0_reg);
+		v &= ~(clk_mask(TAURUS_CPLL_RSTB_WIDTH) << TAURUS_CPLL_RSTB_SHIFT);
+		writel(v, cpll0_reg);
+		readl(cpll0_reg);
+		spin_unlock_irqrestore(cpud->lock, flags);
+		udelay(TAURUS_DELAY_PLL_FOR_RESET);
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cpll0_reg);
-	v &= ~(clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT);
-	v |= (divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT;
-	v &= ~(clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
-	v |= (prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT;
-	writel(v, cpll0_reg);
-	readl(cpll0_reg);
-	v = readl(cplldiv_reg);
-	writel(v | BIT(TAURUS_CPLLDIV_MODE_OVERRIDE), cplldiv_reg);
-	readl(cplldiv_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
+		spin_lock_irqsave(cpud->lock, flags);
+		v = readl(cpll0_reg);
+		v &= ~(clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT);
+		v |= (divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT;
+		v &= ~(clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
+		v |= (prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT;
+		writel(v, cpll0_reg);
+		readl(cpll0_reg);
+		v = readl(cplldiv_reg);
+		writel(v | BIT(TAURUS_CPLLDIV_MODE_OVERRIDE), cplldiv_reg);
+		readl(cplldiv_reg);
+		spin_unlock_irqrestore(cpud->lock, flags);
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cpll0_reg);
-	v |= BIT(TAURUS_CPLL_RSTB_SHIFT);
-	writel(v, cpll0_reg);
-	readl(cpll0_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
-	if (taurus_cpu_wait_cpll_lock(cpud))
-		pr_warn("taurus-clk: CPLL lock timeout, continuing\n");
-	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
+		spin_lock_irqsave(cpud->lock, flags);
+		v = readl(cpll0_reg);
+		v |= BIT(TAURUS_CPLL_RSTB_SHIFT);
+		writel(v, cpll0_reg);
+		readl(cpll0_reg);
+		spin_unlock_irqrestore(cpud->lock, flags);
+		if (taurus_cpu_wait_cpll_lock(cpud))
+			pr_warn("taurus-clk: CPLL lock timeout, continuing\n");
+		udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
+	} else {
+		spin_lock_irqsave(cpud->lock, flags);
+		v = readl(cplldiv_reg);
+		writel(v | BIT(TAURUS_CPLLDIV_MODE_OVERRIDE), cplldiv_reg);
+		readl(cplldiv_reg);
+		spin_unlock_irqrestore(cpud->lock, flags);
+	}
 
 	spin_lock_irqsave(cpud->lock, flags);
 	v = readl(cplldiv_reg);

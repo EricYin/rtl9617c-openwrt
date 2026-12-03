@@ -1,6 +1,6 @@
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -7445,6 +7445,15 @@ void ieee80211_remain_on_channel_expired
+@@ -7445,6 +7445,17 @@ void ieee80211_remain_on_channel_expired
  void ieee80211_stop_rx_ba_session(struct ieee80211_vif *vif, u16 ba_rx_bitmap,
  				  const u8 *addr);
  
@@ -12,6 +12,8 @@
 +				u16 next_seq, const u8 pn[6], u16 received);
 +void ieee80211_rx_shortcut_account(struct ieee80211_sta *sta, u8 tid,
 +				   u32 mpdus, u32 msdus, u32 bytes);
++void ieee80211_rx_shortcut_rate(struct ieee80211_sta *sta,
++				struct ieee80211_rx_status *status);
 +
  /**
   * ieee80211_mark_rx_ba_filtered_frames - move RX BA window and mark filtered
@@ -27,9 +29,83 @@
  
  	union {
  		struct {
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -17,6 +17,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/etherdevice.h>
+ #include <linux/rhashtable.h>
++#include <linux/jiffies.h>
+ #include <linux/u64_stats_sync.h>
+ #include "key.h"
+ 
+@@ -439,6 +440,8 @@ struct ieee80211_sta_rx_stats {
+ 	u8 chains;
+ 	s8 chain_signal_last[IEEE80211_MAX_CHAINS];
+ 	u32 last_rate;
++	unsigned long last_legacy_rx;
++	u8 legacy_rx_streak;
+ 	struct u64_stats_sync syncp;
+ 	u64_stats_t bytes;
+ 	u64_stats_t msdu[IEEE80211_NUM_TIDS + 1];
+@@ -1159,4 +1162,42 @@ static inline u32 sta_stats_encode_rate(struct ieee80211_rx_status *s)
+ 	return r;
+ }
+ 
++static inline void sta_stats_update_rx_rate(struct link_sta_info *link_sta,
++					    struct ieee80211_sta_rx_stats *stats,
++					    struct ieee80211_rx_status *status)
++{
++	u32 rate = sta_stats_encode_rate(status);
++
++	if (rate == STA_STATS_RATE_INVALID)
++		return;
++
++	/*
++	 * HT/VHT/HE/EHT stations routinely send unicast control-plane data
++	 * frames (ARP NUD probes/replies, EAPOL, IPv6 ND, DHCP) at the lowest
++	 * legacy basic rate (e.g. 6 Mbit/s, 20 MHz). Ignore isolated legacy
++	 * frames once a non-legacy rate is known, unless a sustained burst
++	 * (>= 16 legacy frames with <= 1s gap) indicates real legacy fallback.
++	 */
++	if (status->encoding == RX_ENC_LEGACY &&
++	    stats->last_rate != STA_STATS_RATE_INVALID &&
++	    STA_STATS_GET(TYPE, stats->last_rate) != STA_STATS_RATE_TYPE_LEGACY &&
++	    link_sta->pub &&
++	    (link_sta->pub->ht_cap.ht_supported ||
++	     link_sta->pub->vht_cap.vht_supported ||
++	     link_sta->pub->he_cap.has_he ||
++	     link_sta->pub->eht_cap.has_eht)) {
++		if (time_after(jiffies, stats->last_legacy_rx + HZ))
++			stats->legacy_rx_streak = 0;
++		stats->last_legacy_rx = jiffies;
++		if (stats->legacy_rx_streak < 16)
++			stats->legacy_rx_streak++;
++		if (stats->legacy_rx_streak < 16)
++			return;
++	} else {
++		stats->legacy_rx_streak = 0;
++	}
++
++	stats->last_rate = rate;
++}
++
+ #endif /* STA_INFO_H */
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -4368,6 +4368,18 @@ static void ieee80211_rx_handlers(struct
+@@ -1899,8 +1899,9 @@ ieee80211_rx_h_sta_process(struct ieee80211_rx_data *rx)
+ 		 * match the current local configuration when processed.
+ 		 */
+ 		link_sta->rx_stats.last_rx = jiffies;
+-		if (ieee80211_is_data_present(hdr->frame_control))
+-			link_sta->rx_stats.last_rate = sta_stats_encode_rate(status);
++		if (ieee80211_is_data_present(hdr->frame_control) &&
++		    !is_multicast_ether_addr(ieee80211_get_DA(hdr)))
++			sta_stats_update_rx_rate(link_sta, &link_sta->rx_stats, status);
+ 	}
+ 
+ 	link_sta->rx_stats.fragments++;
+@@ -4368,6 +4369,18 @@ static void ieee80211_rx_handlers(struct
  		CALL_RXH(ieee80211_rx_h_uapsd_and_pspoll);
  		CALL_RXH(ieee80211_rx_h_sta_process);
  		CALL_RXH(ieee80211_rx_h_decrypt);
@@ -48,7 +124,7 @@
  		CALL_RXH(ieee80211_rx_h_defragment);
  		CALL_RXH(ieee80211_rx_h_michael_mic_verify);
  		/* must be after MMIC verify so header is counted in MPDU mic */
-@@ -4604,6 +4616,89 @@ release:
+@@ -4604,6 +4617,101 @@ release:
  }
  EXPORT_SYMBOL(ieee80211_mark_rx_ba_filtered_frames);
  
@@ -135,6 +211,28 @@
 +}
 +EXPORT_SYMBOL_GPL(ieee80211_rx_shortcut_account);
 +
++void ieee80211_rx_shortcut_rate(struct ieee80211_sta *pubsta,
++				struct ieee80211_rx_status *status)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++	struct ieee80211_local *local = sta->sdata->local;
++
++	spin_lock_bh(&local->rx_path_lock);
++	sta_stats_update_rx_rate(&sta->deflink, &sta->deflink.rx_stats, status);
++	spin_unlock_bh(&local->rx_path_lock);
++}
++EXPORT_SYMBOL_GPL(ieee80211_rx_shortcut_rate);
++
  /* main receive path */
  
  static inline int ieee80211_bssid_match(const u8 *raddr, const u8 *addr)
+@@ -4961,7 +5069,8 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
+ 	/* end of statistics */
+ 
+ 	stats->last_rx = jiffies;
+-	stats->last_rate = sta_stats_encode_rate(status);
++	if (!is_multicast_ether_addr(da))
++		sta_stats_update_rx_rate(link_sta, stats, status);
+ 
+ 	stats->fragments++;
+ 	stats->packets++;

@@ -563,7 +563,7 @@
  	default:
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -0,0 +1,1780 @@
+@@ -0,0 +1,1859 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -587,6 +587,7 @@
 +#include "fw.h"
 +#include "pci.h"
 +#include "reg.h"
++#include "txrx.h"
 +#include "util.h"
 +#include "wfo.h"
 +
@@ -1202,6 +1203,83 @@
 +	local_bh_enable();
 +}
 +
++static u8 rtw89_wfo_rxdesc_to_nl_he_gi(u8 desc_gi)
++{
++	switch (desc_gi) {
++	case RTW89_GILTF_SGI_4XHE08:
++	case RTW89_GILTF_2XHE08:
++	case RTW89_GILTF_1XHE08:
++		return NL80211_RATE_INFO_HE_GI_0_8;
++	case RTW89_GILTF_2XHE16:
++	case RTW89_GILTF_1XHE16:
++		return NL80211_RATE_INFO_HE_GI_1_6;
++	default:
++		return NL80211_RATE_INFO_HE_GI_3_2;
++	}
++}
++
++static void rtw89_wfo_host_rx_shortcut_rate(void *host_ctx,
++					    const u8 *sta_addr,
++					    const u8 *bssid,
++					    u8 macid, u32 rx_wd1)
++{
++	struct rtw89_wfo *wfo = host_ctx;
++	struct rtw89_dev *rtwdev = wfo->rtwdev;
++	const struct cfg80211_chan_def *chandef =
++		rtw89_chandef_get(rtwdev, RTW89_CHANCTX_0);
++	struct ieee80211_rx_status status = {};
++	struct ieee80211_sta *sta;
++	u16 data_rate = FIELD_GET(AX_RXD_RX_DATARATE_MASK, rx_wd1);
++	u8 gi_ltf = FIELD_GET(AX_RXD_RX_GI_LTF_MASK, rx_wd1);
++	u8 bw = rtw89_is_rtl8852c_mac(rtwdev) ?
++		FIELD_GET(AX_RXD_BW_v1_MASK, rx_wd1) :
++		FIELD_GET(AX_RXD_BW_MASK, rx_wd1);
++	u8 mode = rtw89_get_data_rate_mode(rtwdev, data_rate);
++
++	if (!chandef->chan || macid >= RTL9617C_WFO_MAX_MACIDS)
++		return;
++
++	status.band = chandef->chan->band;
++	status.bw = rtw89_hw_to_rate_info_bw(bw);
++	if (mode == DATA_RATE_MODE_NON_HT) {
++		status.encoding = RX_ENC_LEGACY;
++		status.rate_idx = rtw89_get_data_not_ht_idx(rtwdev, data_rate);
++		if (status.band != NL80211_BAND_2GHZ) {
++			if (status.rate_idx < RTW89_HW_RATE_OFDM6)
++				status.rate_idx = 0;
++			else
++				status.rate_idx -= 4;
++		}
++	} else if (mode == DATA_RATE_MODE_HT) {
++		status.encoding = RX_ENC_HT;
++		status.rate_idx = rtw89_get_data_ht_mcs(rtwdev, data_rate);
++		if (gi_ltf)
++			status.enc_flags |= RX_ENC_FLAG_SHORT_GI;
++	} else if (mode == DATA_RATE_MODE_VHT) {
++		status.encoding = RX_ENC_VHT;
++		status.rate_idx = rtw89_get_data_mcs(rtwdev, data_rate);
++		status.nss = rtw89_get_data_nss(rtwdev, data_rate) + 1;
++		if (gi_ltf)
++			status.enc_flags |= RX_ENC_FLAG_SHORT_GI;
++	} else if (mode == DATA_RATE_MODE_HE) {
++		status.encoding = RX_ENC_HE;
++		status.rate_idx = rtw89_get_data_mcs(rtwdev, data_rate);
++		status.nss = rtw89_get_data_nss(rtwdev, data_rate) + 1;
++		status.he_gi = rtw89_wfo_rxdesc_to_nl_he_gi(gi_ltf);
++	} else {
++		return;
++	}
++
++	local_bh_disable();
++	rcu_read_lock();
++	sta = ieee80211_find_sta_by_ifaddr(rtwdev->hw, sta_addr,
++					   rtw89_wfo_bssid_arg(bssid));
++	if (sta)
++		ieee80211_rx_shortcut_rate(sta, &status);
++	rcu_read_unlock();
++	local_bh_enable();
++}
++
 +static void rtw89_wfo_host_sta_set_buffered(void *host_ctx, const u8 *sta_addr,
 +					    const u8 *bssid, u16 tid_mask)
 +{
@@ -1421,6 +1499,7 @@
 +	.send_h2c_cmac_ext = rtw89_wfo_host_send_h2c_cmac_ext,
 +	.send_h2c_dctl_key_pn = rtw89_wfo_host_send_h2c_dctl_key_pn,
 +	.replay_state = rtw89_wfo_host_replay_state,
++	.rx_shortcut_rate = rtw89_wfo_host_rx_shortcut_rate,
 +};
 +
 +static void rtw89_wfo_apply_hw_caps(struct rtw89_dev *rtwdev,

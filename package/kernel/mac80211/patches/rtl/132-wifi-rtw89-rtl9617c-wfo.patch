@@ -557,9 +557,9 @@
  		rtw89_hci_recovery_start(rtwdev);
  		break;
  	default:
---- a/drivers/net/wireless/realtek/rtw89/wfo.c	1970-01-01 08:00:00.000000000 +0800
-+++ b/drivers/net/wireless/realtek/rtw89/wfo.c	2026-11-30 19:24:13.920122449 +0800
-@@ -0,0 +1,1689 @@
+--- /dev/null
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -0,0 +1,1716 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -1487,28 +1487,50 @@
 +
 +static void rtw89_wfo_unbind_locked(struct rtw89_wfo *wfo)
 +{
++	struct rtw89_dev *rtwdev = wfo->rtwdev;
 +	const struct rtl9617c_wfo_backend_ops *ops;
++	bool was_attached;
 +	void *ctx;
 +
 +	lockdep_assert_held(&rtw89_wfo_mutex);
 +	mutex_lock(&wfo->ctrl_mutex);
-+	WRITE_ONCE(wfo->tx_active, false);
-+	WRITE_ONCE(wfo->rx_owned, false);
-+	WRITE_ONCE(wfo->attached, false);
-+	smp_wmb();
 +	ops = rcu_dereference_protected(wfo->ops,
 +					lockdep_is_held(&wfo->ctrl_mutex));
 +	ctx = wfo->wfo_ctx;
-+	if (ops && ctx && ops->detach)
-+		ops->detach(ctx, true);
++	was_attached = READ_ONCE(wfo->attached);
++	if (was_attached) {
++		/* Freeze host TX and RX NAPI before clearing tx_active/rx_owned
++		 * so mac80211 cannot fall back to host PCIe rings while hardware
++		 * TXBD_DESA still points at WFO DMA memory.
++		 */
++		ieee80211_stop_queues(rtwdev->hw);
++		rtw89_wfo_host_quiesce_irq_napi(wfo);
++	}
++	WRITE_ONCE(wfo->tx_active, false);
++	WRITE_ONCE(wfo->rx_owned, false);
++	WRITE_ONCE(wfo->attached, false);
 +	rcu_assign_pointer(wfo->ops, NULL);
 +	wfo->wfo_ctx = NULL;
 +	mutex_unlock(&wfo->ctrl_mutex);
 +
++	/* Drain all lockless RCU readers (tx_request, rx_poll, wake_tx_queue,
++	 * rate_report, sta_notify) before detaching and freeing WFO buffers.
++	 */
 +	synchronize_rcu();
 +
-+	if (ops && ctx && ops->free_radio)
-+		ops->free_radio(ctx);
++	if (ops && ctx) {
++		if (ops->detach) {
++			ops->detach(ctx, true);
++		} else if (was_attached) {
++			rtw89_wfo_host_restore_irq(wfo);
++			ieee80211_wake_queues(rtwdev->hw);
++		}
++		if (ops->free_radio)
++			ops->free_radio(ctx);
++	} else if (was_attached) {
++		rtw89_wfo_host_restore_irq(wfo);
++		ieee80211_wake_queues(rtwdev->hw);
++	}
 +}
 +
 +static void rtw89_wfo_count_sta_iter(void *data, struct ieee80211_sta *sta)
@@ -1664,8 +1686,13 @@
 +	mutex_lock(&wfo->ctrl_mutex);
 +	ops = rcu_dereference_protected(wfo->ops,
 +					lockdep_is_held(&wfo->ctrl_mutex));
-+	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->attached))
++	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->attached)) {
++		WRITE_ONCE(wfo->tx_active, false);
++		WRITE_ONCE(wfo->rx_owned, false);
++		WRITE_ONCE(wfo->attached, false);
++		synchronize_rcu();
 +		ops->detach(wfo->wfo_ctx, false);
++	}
 +	mutex_unlock(&wfo->ctrl_mutex);
 +}
 +

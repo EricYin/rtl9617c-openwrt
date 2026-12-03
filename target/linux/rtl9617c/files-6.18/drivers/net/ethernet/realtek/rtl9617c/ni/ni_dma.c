@@ -1350,9 +1350,24 @@ int rtl_ni_dma_wifi_vp_start(struct rtl_ni_dma *dma, unsigned int vp,
 void rtl_ni_dma_wifi_vp_stop(struct rtl_ni_dma *dma, unsigned int vp)
 {
 	void __iomem *base = dma->base;
-	u32 val;
+	void __iomem *reg = base + DMA_VP(vp);
+	u32 target, hw, val;
 
-	writel(0, base + DMA_VP(vp) + DMA_VP_ENABLE);
+	/* Drain descriptors PE0 already submitted before disabling VP, then
+	 * allow the last two prefetched payload reads to retire before the
+	 * uplink descriptor ring and RX buffers are freed.
+	 */
+	if (readl(reg + DMA_VP_ENABLE) & DMA_VP_ENABLE_EN) {
+		target = readl(reg + DMA_VP_WRITE) &
+			 (RTL_NI_WIFI_UPLINK_ENTRIES - 1);
+		readl_poll_timeout(reg + DMA_VP_READ, hw,
+				   (hw & (RTL_NI_WIFI_UPLINK_ENTRIES - 1)) == target,
+				   10, 100000);
+		usleep_range(1000, 2000);
+	}
+
+	writel(0, reg + DMA_VP_ENABLE);
+	readl(reg + DMA_VP_ENABLE);
 	val = readl(base + DMA_AXI_USER_SELECT);
 	val = (val & ~DMA_AXI_USER_SEL_MASK(vp)) | DMA_AXI_USER_SEL_PAT1(vp);
 	writel(val, base + DMA_AXI_USER_SELECT);

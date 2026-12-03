@@ -907,6 +907,8 @@ static void rtl_ni_qm_wifi_radio_stop_locked(struct rtl9617c_ni *ni,
 	rtl_ni_write(ni, RTL_QM_SCH_CFG(radio->cpu), 0);
 	if (!radio->pool_ready)
 		rtl_ni_write(ni, RTL_QM_EQ_CFG0(radio->eq), 0);
+	rtl_ni_read(ni, RTL_QM_ES_CTRL);
+	usleep_range(500, 1000);
 }
 
 int rtl_ni_qm_wifi_radio_attach(struct rtl9617c_ni *ni, unsigned int slot,

@@ -138,7 +138,7 @@
 		};
 		wifi {
 			label = "wifi";
-			linux,code = <KEY_WLAN>;
+			linux,code = <KEY_RFKILL>;
 			gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
 			debounce-interval = <60>;
 		};

@@ -140,6 +140,21 @@ if [ "$wps_started" = "1" ]; then
 			done
 			[ "$succeeded" = "1" ] && break
 			[ "$any_active" = "0" ] && [ "$i" -ge 2 ] && break
+			if [ "$any_active" = "1" ] && [ -d "$LED_DIR" ]; then
+				if [ -f "$LED_OFF_FLAG" ]; then
+					printf "none\n" > "$LED_DIR/trigger" 2>/dev/null || true
+					printf "0\n" > "$LED_DIR/brightness" 2>/dev/null || true
+				else
+					case "$(cat "$LED_DIR/trigger" 2>/dev/null)" in
+						*"[timer]"*) ;;
+						*)
+							printf "timer\n" > "$LED_DIR/trigger" 2>/dev/null || true
+							printf "200\n" > "$LED_DIR/delay_on" 2>/dev/null || true
+							printf "100\n" > "$LED_DIR/delay_off" 2>/dev/null || true
+							;;
+					esac
+				fi
+			fi
 		done
 
 		if [ "$succeeded" = "1" ] && [ -d "$LED_DIR" ] && [ ! -f "$LED_OFF_FLAG" ]; then

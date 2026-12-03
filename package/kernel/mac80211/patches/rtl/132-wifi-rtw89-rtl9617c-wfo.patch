@@ -272,7 +272,7 @@
  
  	if (old_state == IEEE80211_STA_AUTH &&
  	    new_state == IEEE80211_STA_ASSOC) {
-@@ -946,19 +963,70 @@
+@@ -946,19 +963,73 @@
  	}
  
  	if (old_state == IEEE80211_STA_ASSOC &&
@@ -300,9 +300,13 @@
  
  	if (old_state == IEEE80211_STA_NONE &&
 -	    new_state == IEEE80211_STA_NOTEXIST)
+-		return __rtw89_ops_sta_remove(rtwdev, vif, sta);
 +	    new_state == IEEE80211_STA_NOTEXIST) {
 +		rtw89_wfo_sta_remove(rtwdev, vif, sta);
- 		return __rtw89_ops_sta_remove(rtwdev, vif, sta);
++		ret = __rtw89_ops_sta_remove(rtwdev, vif, sta);
++		if (!ret)
++			rtw89_wfo_maybe_attach(rtwdev, sta);
++		return ret;
 +	}
 +
 +	return 0;
@@ -559,7 +563,7 @@
  	default:
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -0,0 +1,1716 @@
+@@ -0,0 +1,1780 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -1802,15 +1806,42 @@
 +
 +int rtw89_wfo_fallback_tx_fixup(struct sk_buff *skb)
 +{
++	struct sk_buff *frags = skb_shinfo(skb)->frag_list, *part;
 +	int ret;
 +
-+	if (unlikely(skb_is_nonlinear(skb))) {
-+		ret = skb_linearize(skb);
++	/* Finish per-subframe checksums BEFORE linearizing an A-MSDU frag_list,
++	 * otherwise skb_linearize() discards each subframe's CHECKSUM_PARTIAL
++	 * metadata and skb_checksum_help() corrupts head's checksum across all
++	 * concatenated subframes.
++	 */
++	if (unlikely(skb->ip_summed == CHECKSUM_PARTIAL)) {
++		if (frags) {
++			unsigned int frag_bytes = 0;
++
++			for (part = frags; part; part = part->next)
++				frag_bytes += part->len;
++			skb_shinfo(skb)->frag_list = NULL;
++			skb->len -= frag_bytes;
++			skb->data_len -= frag_bytes;
++			ret = skb_checksum_help(skb);
++			skb->len += frag_bytes;
++			skb->data_len += frag_bytes;
++			skb_shinfo(skb)->frag_list = frags;
++		} else {
++			ret = skb_checksum_help(skb);
++		}
 +		if (ret)
 +			return ret;
 +	}
-+	if (unlikely(skb->ip_summed == CHECKSUM_PARTIAL)) {
-+		ret = skb_checksum_help(skb);
++	for (part = frags; part; part = part->next) {
++		if (unlikely(part->ip_summed == CHECKSUM_PARTIAL)) {
++			ret = skb_checksum_help(part);
++			if (ret)
++				return ret;
++		}
++	}
++	if (unlikely(skb_is_nonlinear(skb))) {
++		ret = skb_linearize(skb);
 +		if (ret)
 +			return ret;
 +	}
@@ -2128,6 +2159,43 @@
 +		synchronize_rcu();
 +}
 +
++struct rtw89_wfo_sta_count {
++	struct ieee80211_sta *ignore;
++	unsigned int count;
++};
++
++static void rtw89_wfo_count_other_sta_iter(void *data,
++					   struct ieee80211_sta *sta)
++{
++	struct rtw89_wfo_sta_count *sc = data;
++
++	if (sta != sc->ignore)
++		sc->count++;
++}
++
++void rtw89_wfo_maybe_attach(struct rtw89_dev *rtwdev,
++			    struct ieee80211_sta *ignore_sta)
++{
++	struct rtw89_wfo *wfo = rtwdev->wfo;
++	struct rtw89_wfo_sta_count sc = { .ignore = ignore_sta };
++	const struct rtl9617c_wfo_backend_ops *ops;
++
++	if (!wfo || READ_ONCE(wfo->attached) ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
++		return;
++	ieee80211_iterate_stations_atomic(rtwdev->hw,
++					  rtw89_wfo_count_other_sta_iter, &sc);
++	if (sc.count)
++		return;
++
++	mutex_lock(&wfo->ctrl_mutex);
++	ops = rcu_dereference_protected(wfo->ops,
++					lockdep_is_held(&wfo->ctrl_mutex));
++	if (ops && wfo->wfo_ctx && !READ_ONCE(wfo->attached))
++		ops->attach(wfo->wfo_ctx);
++	mutex_unlock(&wfo->ctrl_mutex);
++}
++
 +void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
 +			 struct ieee80211_sta *sta, bool associated)
 +{
@@ -2278,7 +2346,7 @@
 +#endif
 --- a/drivers/net/wireless/realtek/rtw89/wfo.h	1970-01-01 08:00:00.000000000 +0800
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.h	2026-11-30 19:22:32.860122077 +0800
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,145 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __RTW89_WFO_H__
 +#define __RTW89_WFO_H__
@@ -2338,6 +2406,8 @@
 +		       struct ieee80211_sta *sta);
 +void rtw89_wfo_sta_remove(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
 +			  struct ieee80211_sta *sta);
++void rtw89_wfo_maybe_attach(struct rtw89_dev *rtwdev,
++			    struct ieee80211_sta *ignore_sta);
 +void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
 +			 struct ieee80211_sta *sta, bool associated);
 +void rtw89_wfo_sta_notify(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
@@ -2400,6 +2470,8 @@
 +static inline void rtw89_wfo_sta_remove(struct rtw89_dev *rtwdev,
 +					struct ieee80211_vif *vif,
 +					struct ieee80211_sta *sta) {}
++static inline void rtw89_wfo_maybe_attach(struct rtw89_dev *rtwdev,
++					  struct ieee80211_sta *ignore_sta) {}
 +static inline void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev,
 +				       struct ieee80211_vif *vif,
 +				       struct ieee80211_sta *sta,

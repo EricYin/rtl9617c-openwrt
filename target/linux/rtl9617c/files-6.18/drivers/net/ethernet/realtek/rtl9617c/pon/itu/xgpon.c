@@ -76,6 +76,8 @@ int rtl_pon_xgpon_prepare_locked(struct rtl9617c_pon *pon)
 	pon->pdc_configured = false;
 	pon->traffic_enabled = false;
 	pon->xgpon_pending_valid = false;
+	pon->xgpon_omcc_id = 0;
+	pon->xgpon_recovery_retries = 0;
 	memset(pon->xgpon_restore_tcont, 0, sizeof(pon->xgpon_restore_tcont));
 	/* Full initialization uses aal_xgpon_init timing, not the warm-reset path. */
 	writel(0x00e, pon->control);
@@ -118,7 +120,9 @@ void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon)
 	mutex_lock(&pon->lock);
 	if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON) {
 		rtl_pon_dying_gasp_stop(pon);
+		pon->xgpon_auto_recover = false;
 		pon->xgpon_recover = false;
+		pon->xgpon_recovery_retries = 0;
 		cancel_delayed_work(&pon->xgpon_recovery_work);
 		cancel_delayed_work(&pon->xgpon_health_work);
 		pon->xgpon_restore_pending = false;
@@ -128,6 +132,7 @@ void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon)
 		pon->xgpon_enabled = false;
 		pon->itu_line_epoch++;
 		pon->xgpon_omcc_ready = false;
+		pon->xgpon_omcc_id = 0;
 		pon->xgpon_key_valid = 0;
 		pon->xgpon_key_state = 0;
 		pon->omci_master_key_valid = false;
@@ -208,6 +213,8 @@ int rtl_pon_xgpon_activation_locked(struct rtl9617c_pon *pon, bool enable)
 		goto unlock;
 	}
 	pon->xgpon_last_state = readl(pon->mac + RTL_XGTC_4D30) & 7;
+	pon->xgpon_auto_recover = true;
+	pon->xgpon_recovery_retries = 0;
 	rtl_xgpon_active(&io, true, pon->mode == RTL_PON_XGSPON);
 	msleep(1);
 	gpiod_set_value_cansleep(pon->tx_disable, 0);

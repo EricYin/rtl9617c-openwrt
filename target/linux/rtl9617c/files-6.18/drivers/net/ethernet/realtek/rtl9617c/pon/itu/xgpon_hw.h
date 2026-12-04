@@ -300,6 +300,7 @@ static inline void rtl_xgpon_ploam_transmit(const struct rtl_dq_io *io,
 
 void rtl_xgtc_restart_sync(const struct rtl_dq_io *io);
 int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy);
+void rtl_xgpon_halt_locked(struct rtl9617c_pon *pon, int error);
 
 unsigned int rtl_xgpon_read(void *context, unsigned int reg);
 void rtl_xgpon_write(void *context, unsigned int reg, unsigned int value);

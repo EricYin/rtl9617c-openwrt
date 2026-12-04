@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Default RTL9617C CPU policy to 1000 MHz fixed (userspace) on first boot
+# so aged or lower-bin silicon stays stable without jumping to 1200 MHz.
+
+uci -q get system.cpu >/dev/null && exit 0
+
+uci -q set system.cpu=cpu
+uci -q set system.cpu.governor='userspace'
+uci -q set system.cpu.frequency='1000000'
+uci -q commit system
+
+POLICY=/sys/devices/system/cpu/cpufreq/policy0
+if [ -w "$POLICY/scaling_governor" ] && [ -r "$POLICY/scaling_available_frequencies" ]; then
+	read -r avail < "$POLICY/scaling_available_frequencies"
+	case " $avail " in
+		*" 1000000 "*)
+			printf 'userspace\n' > "$POLICY/scaling_governor" 2>/dev/null
+			printf '1000000\n' > "$POLICY/scaling_setspeed" 2>/dev/null
+			;;
+	esac
+fi

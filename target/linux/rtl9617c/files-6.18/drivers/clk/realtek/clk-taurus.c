@@ -14,6 +14,7 @@
 #include <linux/stop_machine.h>
 #include <asm/barrier.h>
 
+#define TAURUS_REG_BLOCK_RESET		0x098
 #define TAURUS_REG_GLOBAL_CONFIG	0x0c0
 #define TAURUS_REG_STRAP		0x0ac
 #define TAURUS_REG_CPLLDIV		0x200
@@ -33,8 +34,13 @@
 #define TAURUS_PREDIV_BASE		2
 #define TAURUS_PREDIV_SHIFT		12
 #define TAURUS_PREDIV_WIDTH		2
+#define TAURUS_PREDIV_BPS_SHIFT		14
 #define TAURUS_CPLL_RSTB_SHIFT		10
 #define TAURUS_CPLL_RSTB_WIDTH		2
+
+#define TAURUS_RST_RCPU0		20
+#define TAURUS_RST_RCPU1		21
+#define TAURUS_RST_ALL_RCPU_MASK	(BIT(TAURUS_RST_RCPU0) | BIT(TAURUS_RST_RCPU1))
 
 #define TAURUS_CPLLDIV_CORTEX_SHIFT	0
 #define TAURUS_CPLLDIV_CORTEX_WIDTH	6
@@ -44,6 +50,8 @@
 #define TAURUS_CPLLDIV_CF_SEL		11
 #define TAURUS_CPLLDIV_MODE_OVERRIDE	31
 
+#define TAURUS_PEDIV_FPLL_DIV_MASK	0x3fU
+#define TAURUS_PEDIV_FPLL_DIV_DEF	0x04U
 #define TAURUS_PEDIV_OFFLOAD_SEL	6
 #define TAURUS_PEDIV_FULLSPEED_SEL	22
 
@@ -165,13 +173,15 @@ static const struct taurus_cpu_strap_speed taurus_cpu_strap_speed_table[] = {
 };
 
 /*
- * Supported CPU rates for cpufreq/clk_set_rate. Includes 600 MHz (pll=48,
- * div=2) alongside 400 MHz (div=3) and 1200 MHz (div=1) so transitions across
- * 400/600/1200 MHz adjust only div_cortex without resetting CPLL, plus
- * 1150 MHz (pll=46, prediv=5, divn=230, div=1) for silicon binning/margin tests.
+ * Supported CPU rates for cpufreq/clk_set_rate:
+ *  - 400 / 600 / 1200 MHz share CPLL=1200 MHz (pll=48, div=3/2/1)
+ *  - 500 / 1000 MHz share CPLL=1000 MHz (pll=40, div=2/1)
+ * Transitions within each group adjust only div_cortex without resetting CPLL,
+ * while 1100/1150 MHz (pll=44/46, div=1) support silicon-margin tests.
  */
 static const struct taurus_cpu_strap_speed taurus_cpu_rate_table[] = {
 	{ .pll = 48, .div = 3, },
+	{ .pll = 40, .div = 2, },
 	{ .pll = 48, .div = 2, },
 	{ .pll = 50, .div = 2, },
 	{ .pll = 56, .div = 2, },
@@ -567,23 +577,12 @@ static int taurus_cpu_wait_cpll_lock(struct taurus_cpu_daemon *cpud)
 }
 
 static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
-				    u32 prediv, u32 divn)
+				    u32 prediv, u32 divn, bool same_pll)
 {
 	void __iomem *cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
 	void __iomem *cpll0_reg = cpud->reg + TAURUS_REG_CPLL0;
 	unsigned long flags;
-	u32 v, cur_cpll0, cur_divn, cur_prediv;
-	bool same_pll;
-
-	spin_lock_irqsave(cpud->lock, flags);
-	cur_cpll0 = readl(cpll0_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
-
-	cur_divn = (cur_cpll0 & clk_mask(TAURUS_DIVN_WIDTH)) + TAURUS_DIVN_BASE;
-	cur_prediv = ((cur_cpll0 >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH)) +
-		     TAURUS_PREDIV_BASE;
-	same_pll = cur_divn == divn && cur_prediv == prediv &&
-		   ((cur_cpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH));
+	u32 v;
 
 	spin_lock_irqsave(cpud->lock, flags);
 	v = readl(cplldiv_reg);
@@ -611,6 +610,7 @@ static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
 		v |= (divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT;
 		v &= ~(clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
 		v |= (prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT;
+		v &= ~BIT(TAURUS_PREDIV_BPS_SHIFT);
 		writel(v, cpll0_reg);
 		readl(cpll0_reg);
 		v = readl(cplldiv_reg);
@@ -662,10 +662,12 @@ static int taurus_cpu_apply_rate_locked(struct taurus_cpu_daemon *cpud,
 	void __iomem *cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
 	void __iomem *cpll0_reg = cpud->reg + TAURUS_REG_CPLL0;
 	u32 cpll0, cplldiv, fpll0, pediv;
+	u32 cur_divn, cur_prediv, cur_div, cur_rstb;
 	unsigned long ref_rate;
 	unsigned long long target;
 	u32 mult = 0, div = 0, prediv = 0, divn = 0;
 	unsigned long flags = 0;
+	bool same_pll;
 	int ret, i;
 
 	ref_rate = cpud->ref_rate;
@@ -703,13 +705,34 @@ static int taurus_cpu_apply_rate_locked(struct taurus_cpu_daemon *cpud,
 	pediv = readl(cpud->reg + TAURUS_REG_PEDIV);
 	spin_unlock_irqrestore(cpud->lock, flags);
 
-	if (pediv & BIT(TAURUS_PEDIV_OFFLOAD_SEL))
+	cur_divn = (cpll0 & clk_mask(TAURUS_DIVN_WIDTH)) + TAURUS_DIVN_BASE;
+	cur_prediv = ((cpll0 >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH)) +
+		     TAURUS_PREDIV_BASE;
+	cur_rstb = (cpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH);
+	cur_div = (cplldiv & clk_mask(TAURUS_CPLLDIV_CORTEX_WIDTH)) >> 1;
+	if (cur_div == 0)
+		cur_div = 1;
+
+	same_pll = !(cpll0 & BIT(TAURUS_PREDIV_BPS_SHIFT)) &&
+		   cur_divn == divn && cur_prediv == prediv && cur_rstb != 0;
+
+	if (!(cplldiv & BIT(TAURUS_CPLLDIV_CF_SEL)) && same_pll &&
+	    (cplldiv & BIT(TAURUS_CPLLDIV_OVERRIDE)) && cur_div == div)
+		return 0;
+
+	/*
+	 * Never reset/reprogram CPLL while Packet Engine is clocked from it
+	 * (PEDIV.offload_sel=1). Same-PLL cortex divider transitions (e.g.
+	 * 400/600/1200 MHz at CPLL=1200 or 500/1000 MHz at CPLL=1000) never
+	 * disturb CPLL and remain safe.
+	 */
+	if (!same_pll && (pediv & BIT(TAURUS_PEDIV_OFFLOAD_SEL)))
 		return -EBUSY;
 
 	if (!((fpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH)))
 		return -EIO;
 
-	ret = taurus_cpu_program_clock(cpud, div, prediv, divn);
+	ret = taurus_cpu_program_clock(cpud, div, prediv, divn, same_pll);
 	if (ret)
 		return ret;
 
@@ -878,6 +901,46 @@ static int (*taurus_clk_setup_fns[])(struct device_node *np,
 	[TAURUS_CLK_CPU_DAEMON]		= taurus_clk_cpu_daemon,
 };
 
+static void __init taurus_pe_ensure_fpll_clk(struct taurus_clk_reg *clk_reg)
+{
+	void __iomem *pediv_reg = clk_reg->regbase + TAURUS_REG_PEDIV;
+	u32 pediv, fpll0, rst;
+	unsigned long flags;
+
+	spin_lock_irqsave(&clk_reg->regs_lock, flags);
+	pediv = readl(pediv_reg);
+	if (!(pediv & BIT(TAURUS_PEDIV_OFFLOAD_SEL))) {
+		spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
+		return;
+	}
+
+	/*
+	 * Switch mux_pe from CPLL (div_c2f) back to FPLL (div_fpll) only when
+	 * FPLL is active and both Taroko RCPU cores are held in reset so any
+	 * bootloader-owned PE is never glitched.
+	 */
+	fpll0 = readl(clk_reg->regbase + TAURUS_REG_FPLL0);
+	rst = readl(clk_reg->regbase + TAURUS_REG_BLOCK_RESET);
+	if (!((fpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH)) ||
+	    (rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
+		spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
+		pr_warn("taurus-clk: PEDIV.offload_sel=1 kept (fpll0=0x%08x rst=0x%08x)\n",
+			fpll0, rst);
+		return;
+	}
+
+	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK))
+		pediv |= TAURUS_PEDIV_FPLL_DIV_DEF;
+	pediv &= ~BIT(TAURUS_PEDIV_OFFLOAD_SEL);
+	writel(pediv, pediv_reg);
+	readl(pediv_reg);
+	spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
+	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
+
+	pr_info("taurus-clk: switched idle PE clock mux from CPLL to FPLL (PEDIV=0x%08x)\n",
+		pediv);
+}
+
 static void __init taurus_soc_clks_setup(struct device_node *np)
 {
 	struct device_node *childnp;
@@ -895,6 +958,7 @@ static void __init taurus_soc_clks_setup(struct device_node *np)
 		return;
 	}
 	spin_lock_init(&soc_clk_reg->regs_lock);
+	taurus_pe_ensure_fpll_clk(soc_clk_reg);
 
 	for_each_child_of_node(np, childnp) {
 		clk_id = of_match_node(taurus_soc_clks_ids, childnp);

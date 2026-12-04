@@ -13,6 +13,9 @@ struct rtl_oam_port {
 	unsigned int llid;
 	bool control;
 	bool mac_configured;
+	u32 tbf_handle;
+	u32 ets_handle;
+	u32 ets_parent;
 };
 
 #define EPON_STATIC 0x0014

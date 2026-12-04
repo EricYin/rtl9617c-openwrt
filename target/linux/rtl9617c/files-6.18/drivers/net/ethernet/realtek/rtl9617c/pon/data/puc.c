@@ -93,6 +93,70 @@ int rtl_puc_bp_access(void *context, unsigned int reg, unsigned int value)
 }
 
 
+static void rtl_puc_aggregate_shaper_apply_locked(struct rtl9617c_pon *pon)
+{
+	u32 kbps, rate_m, rate_k, cbs;
+	u32 agg0, agg1;
+
+	lockdep_assert_held(&pon->lock);
+
+	if (!pon->puc_agr_en || !pon->puc_agr_kbps) {
+		rtl_pon_update(pon->mac + AGGREGATE0, GENMASK(25, 0), 0);
+		rtl_pon_update(pon->mac + AGGREGATE1, GENMASK(11, 0), 0);
+		return;
+	}
+
+	/* Matches vendor ca-rtk.ko dal_rtl8277c_ponmac_egrBandwidthCtrlRate_set
+	 * and ca-ne.ko aal_puc_agr_shp_ctrl_set: rate_k = kbps % 1000 in [9:0],
+	 * rate_m = kbps / 1000 in [25:10], cbs ladder in AGGREGATE1[9:0],
+	 * enb = 2 in AGGREGATE1[11:10].
+	 */
+	kbps = clamp_t(u32, pon->puc_agr_kbps, 1U, 32767999U);
+	rate_m = kbps / 1000U;
+	rate_k = kbps % 1000U;
+	if (kbps <= 49999U)
+		cbs = 5U;
+	else if (kbps <= 99999U)
+		cbs = 10U;
+	else if (kbps <= 999999U)
+		cbs = 100U;
+	else
+		cbs = 1000U;
+
+	agg0 = (rate_k & 0x3ffU) | ((rate_m & 0xffffU) << 10);
+	agg1 = (cbs & 0x3ffU) | (2U << 10);
+	rtl_pon_update(pon->mac + AGGREGATE0, GENMASK(25, 0), agg0);
+	rtl_pon_update(pon->mac + AGGREGATE1, GENMASK(11, 0), agg1);
+}
+
+int rtl_puc_aggregate_shaper_set(struct rtl9617c_pon *pon, bool enable,
+				 u64 rate_kbps, u32 burst_bytes)
+{
+	u32 kbps = 0;
+
+	lockdep_assert_held(&pon->lock);
+
+	if (!enable) {
+		pon->puc_agr_en = false;
+		pon->puc_agr_kbps = 0;
+		if (pon->puc_configured &&
+		    !pon->gpon_drain.phase && !pon->xgpon_recovery_phase)
+			rtl_puc_aggregate_shaper_apply_locked(pon);
+		return 0;
+	}
+
+	if (pon->gpon_drain.phase || pon->xgpon_recovery_phase)
+		return -EBUSY;
+	if (!pon->puc_configured)
+		return -EOPNOTSUPP;
+
+	kbps = (u32)clamp_t(u64, rate_kbps, 1ULL, 32767999ULL);
+	pon->puc_agr_en = true;
+	pon->puc_agr_kbps = kbps;
+	rtl_puc_aggregate_shaper_apply_locked(pon);
+	return 0;
+}
+
 int __rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 {
 	u32 status;
@@ -112,6 +176,8 @@ int __rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 	if (!rtl_pon_mode_is_epon(pon->mode)) {
 		ret = rtl_puc_itu_configure(pon, &bp);
 		pon->puc_configured = !ret;
+		if (pon->puc_configured)
+			rtl_puc_aggregate_shaper_apply_locked(pon);
 		goto unlock;
 	}
 	ret = rtl9617c_ni_report_configure(pon->ni_dev,
@@ -209,8 +275,7 @@ int __rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 		goto unlock;
 	/* The final RTL8277C DAL stage enables both schedulers after AAL setup. */
 	rtl_pon_update(pon->mac + BTC, BIT(24) | BIT(25), BIT(24) | BIT(25));
-	rtl_pon_update(pon->mac + AGGREGATE0, GENMASK(25, 0), 0);
-	rtl_pon_update(pon->mac + AGGREGATE1, GENMASK(11, 0), 0);
+	rtl_puc_aggregate_shaper_apply_locked(pon);
 	pon->puc_configured = true;
 	for (i = 0; i < 8; i++) {
 		pon->epon_sla_length[i] = 1;
@@ -241,14 +306,15 @@ ssize_t rtl_pon_puc_state(struct rtl9617c_pon *pon, char *buf)
 	int ret;
 
 	length = sysfs_emit(buf,
-		"configured=%u error=%d bm=%08x status=%08x config=%08x mode=%08x btc=%08x report=%08x thresholds=%08x/%08x limits=%08x/%08x/%08x backpressure=%08x valid=%08x/%08x/%08x/%08x ni_report=%08x\n",
+		"configured=%u error=%d bm=%08x status=%08x config=%08x mode=%08x btc=%08x report=%08x thresholds=%08x/%08x limits=%08x/%08x/%08x backpressure=%08x valid=%08x/%08x/%08x/%08x agr=%08x/%08x ni_report=%08x\n",
 		pon->puc_configured, pon->puc_error, readl(pon->mac + BM_STATUS), readl(pon->mac + PUC_STATUS),
 		readl(pon->mac + PUC_CONFIG), readl(pon->mac + VOQ_MODE), readl(pon->mac + BTC),
 		readl(pon->mac + REPORT), readl(pon->mac + REPORT_Q12), readl(pon->mac + REPORT_Q34),
 		readl(pon->mac + LIMIT_A), readl(pon->mac + LIMIT_A + 4), readl(pon->mac + LIMIT_A + 8),
 		readl(pon->mac + BACKPRESSURE), readl(pon->mac + VALID_VOQ0),
 		readl(pon->mac + VALID_VOQ0 - 4), readl(pon->mac + VALID_VOQ0 - 8),
-		readl(pon->mac + VALID_VOQ0 - 12), rtl9617c_ni_report_state(pon->ni_dev));
+		readl(pon->mac + VALID_VOQ0 - 12), readl(pon->mac + AGGREGATE0),
+		readl(pon->mac + AGGREGATE1), rtl9617c_ni_report_state(pon->ni_dev));
 	for (i = 0; i < 2; i++) {
 		ret = rtl_puc_access(pon, PVT_ACCESS, i, false);
 		if (ret)

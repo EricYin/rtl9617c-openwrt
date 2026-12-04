@@ -62,6 +62,8 @@ unsigned int rtl_puc_bp_read(void *context, unsigned int index);
 void rtl_puc_bp_write(void *context, unsigned int index, unsigned int value);
 int rtl_puc_bp_access(void *context, unsigned int index, unsigned int value);
 int rtl_puc_token_buckets(struct rtl9617c_pon *pon, unsigned int first);
+int rtl_puc_aggregate_shaper_set(struct rtl9617c_pon *pon, bool enable,
+				 u64 rate_kbps, u32 burst_bytes);
 void rtl_omci_prefix(unsigned char prefix[16], unsigned int wire_length,
 		     unsigned char priority);
 int rtl_omci_mic(struct rtl9617c_pon *pon, u8 direction, const u8 *data,

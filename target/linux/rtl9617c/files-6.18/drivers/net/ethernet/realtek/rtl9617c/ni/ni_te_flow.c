@@ -33,6 +33,7 @@
 #include <linux/workqueue.h>
 
 #include "ni.h"
+#include "ni_ext.h"
 #include "ni_l2_sec.h"
 #include "ni_pie.h"
 #include "ni_te_flow.h"
@@ -3895,6 +3896,7 @@ static void te_flow_debugfs_init(struct rtl_te_flow *te)
 	debugfs_create_file("audit", 0600, dir, te, &rtl_te_audit_fops);
 	rtl_ni_l2_sec_debugfs_init(container_of(te, struct rtl9617c_ni, te), dir);
 	rtl_te_pie_debugfs_init(te, dir);
+	rtl_ni_qos_debugfs_init(container_of(te, struct rtl9617c_ni, te), dir);
 }
 
 static void te_flow_debugfs_exit(struct rtl_te_flow *te)

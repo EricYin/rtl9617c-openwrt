@@ -94,11 +94,19 @@ struct dentry;
 /* ------------------------------------------------------------------ */
 #define L3TE_TE_GLB_CTRL		0x9004u
 #define L3TE_TE_GLB_POLICER_EN		BIT(0)
+#define L3TE_TE_GLB_SHAPER_EN		BIT(1)
 #define L3TE_GLB_CTRL_WRED_EN		BIT(3)
 #define L3TE_GLB_CTRL_MARK_ECN_EN	BIT(4)
 #define L3TE_GLB_CTRL_POL_ECN_EN	BIT(5)
 #define L3TE_GLB_CTRL_WRED_ECN_EN	BIT(6)
 #define L3TE_TE_GLB_POL_GRP_64		BIT(25)
+
+/* L3TE port shaper registers (ca-ne.ko aal_l3_te_shaper_port_tbc_set @0x6b6e0) */
+#define L3TE_SHP_IPG_CFG		0x9300u
+#define L3TE_SHP_PORT_IPG_SEL		0x9304u
+#define L3TE_SHP_PORT_ACCESS		0x9310u
+#define L3TE_SHP_PORT_DATA1		0x9314u
+#define L3TE_SHP_PORT_DATA0		0x9318u
 
 /* L2FE ARB global control (NE 0x1600): bit 2 enables IP ECN marking support. */
 #define L3TE_L2FE_ARB_CTRL		0x1600u

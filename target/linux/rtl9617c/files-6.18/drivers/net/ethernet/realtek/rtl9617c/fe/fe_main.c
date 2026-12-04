@@ -30,6 +30,7 @@
 #include "fe_priv.h"
 #include "fe_cls.h"
 #include "fe_mcast.h"
+#include "fe_mcast_l3.h"
 #include "fe_napt6.h"
 #include "fe_tunnel.h"
 #include "rtl9617c_itu.h"
@@ -411,8 +412,13 @@ static int rtl_fe_prepare(struct rtl_fe *fe)
 
 	rtl_fe_write(fe, RTL_FE_PPP_PROTOCOL0, 0x11);
 	rtl_fe_write(fe, RTL_FE_PPP_PROTOCOL1, PPP_IP | PPP_IPV6 << 16);
+	/*
+	 * 0x30a4[17:12] is L3FE_GLB_GLB_CFG.mc_port (0x20 = 32, matching OEM
+	 * fc_8277c/fc_mgr and L2FE_PP_DPB ldpid_pattern=4 so MC=1 packets
+	 * bypass L2FE FDB/PLE and preserve L3FE mcgid into NI_HV_MCE).
+	 */
 	rtl_fe_rmw(fe, RTL_FE_TABLE_CFG0, GENMASK(17, 12),
-		   BIT(31) | (RTL_FE_DUAL_HASH_EIF_BASE << 12));
+		   BIT(31) | (RTL_FE_MC_L3FE_LDPID << 12));
 	rtl_fe_rmw(fe, RTL_FE_CONTROL, FE_CONTROL_FIELDS, FE_CONTROL_INIT);
 	rtl_fe_rmw(fe, RTL_FE_PPP_CONFIG, 0, 0x1f00);
 	rtl_fe_rmw(fe, RTL_FE_TABLE_CFG1, GENMASK(11, 0), 0xf21);
@@ -1929,10 +1935,13 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	__clear_bit(flow->hash_index, fe->hashes);
 	if (flow->learned)
 		rtl_fe_bridge_flow_removed(fe);
+	if (flow->mcast_l3)
+		rtl_fe_mcast_l3_flow_removed(fe, flow);
 	if (flow->hashed)
 		rhashtable_remove_fast(&fe->cookies, &flow->node, rtl_fe_flow_params);
 	list_del_init(&flow->retry);
 	list_del_init(&flow->bridge_list);
+	list_del_init(&flow->mcast_l3_list);
 	list_del(&flow->list);
 	if (flow->installed)
 		fe->deletes++;
@@ -2484,6 +2493,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		return -ENOMEM;
 	INIT_LIST_HEAD(&flow->retry);
 	INIT_LIST_HEAD(&flow->bridge_list);
+	INIT_LIST_HEAD(&flow->mcast_l3_list);
+	flow->mcast_mcgid = RTL_FE_MCAST_NONE;
+	flow->mcast_hw_index = RTL_FE_MCAST_NONE;
 	flow->cookie = cookie ?: (unsigned long)flow;
 	flow->hash_index = index;
 	flow->crc16 = crc16;
@@ -2515,9 +2527,13 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		if (ret)
 			goto rollback;
 		flow->source_owned = true;
-		ret = rtl_fe_destination_get(fe, flow, data->destination);
-		if (ret)
-			goto rollback;
+		if (!data->action.mcast) {
+			ret = rtl_fe_destination_get(fe, flow, data->destination);
+			if (ret)
+				goto rollback;
+		} else {
+			ether_addr_copy(flow->destination, data->destination);
+		}
 		if (data->tunnel_type) {
 			ret = rtl_fe_install_tunnel(fe, data, flow, &tunnel);
 			if (ret)
@@ -2556,7 +2572,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	}
 
 	/* Host Policing fallback for L3 flows without an explicit police action. */
-	if (!flow->pol_owned && fe->te && data->kind != RTL_FE_RULE_BRIDGE)
+	if (!flow->pol_owned && fe->te && data->kind != RTL_FE_RULE_BRIDGE &&
+	    !data->action.mcast)
 		rtl_fe_resolve_hostpol_source(data);
 	ether_addr_copy(flow->hostpol_source, data->source);
 	ret = rtl_fe_police_bind(fe, data, flow);
@@ -2602,7 +2619,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		data->action.mdata_byte_vld = 1;
 		data->action.mdata_byte = data->output->wifi_id;
 	}
-	peer = rtl_fe_wifi_peer(fe, data->output, data->destination);
+	peer = data->action.mcast ? NULL :
+	       rtl_fe_wifi_peer(fe, data->output, data->destination);
 	if (peer)
 		data->action.mcgid = peer->destination;
 	rtl_fe_action_build_mode(action, &data->action, fe->napt6_active);
@@ -3373,6 +3391,8 @@ static int rtl_fe_flows_show(struct seq_file *s, void *unused)
 			seq_printf(s, " pol2=%u", flow->pol2_slot);
 		if (flow->mcast)
 			seq_printf(s, " mce=%u", flow->mcast_hw_index);
+		if (flow->mcast_l3)
+			seq_puts(s, " l3mc=1");
 		if (flow->tunnel_owned)
 			seq_printf(s, " dual=%u", flow->dual_index);
 		if (flow->deep_queue)
@@ -3728,6 +3748,7 @@ static void rtl_fe_debugfs_init(struct rtl_fe *fe)
 	debugfs_create_file("mirror", 0600, fe->debugfs, fe,
 			    &rtl_fe_mirror_fops);
 	rtl_fe_mcast_debugfs_init(fe);
+	rtl_fe_mcast_l3_debugfs_init(fe);
 	rtl_fe_tunnel_debugfs_init(fe);
 	rtl_fe_napt6_debugfs_init(fe);
 	rtl_fe_cls_debugfs_init(fe);
@@ -3789,6 +3810,7 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	INIT_LIST_HEAD(&fe->wifi_peers);
 	INIT_LIST_HEAD(&fe->retries);
 	INIT_LIST_HEAD(&fe->bridge_flows);
+	INIT_LIST_HEAD(&fe->mcast_l3_flows);
 	INIT_LIST_HEAD(&fe->dest_macs);
 	INIT_LIST_HEAD(&fe->blocks);
 
@@ -3844,15 +3866,23 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 		goto exit_subsystems;
 	}
 
+	fe->mcast_l3 = rtl_fe_mcast_l3_start(fe);
+	if (IS_ERR(fe->mcast_l3)) {
+		dev_warn(dev, "L3 multicast offload unavailable: %ld\n",
+			 PTR_ERR(fe->mcast_l3));
+		fe->mcast_l3 = NULL;
+	}
+
 	fe->netdev_nb.notifier_call = rtl_fe_netdev_event;
 	ret = register_netdevice_notifier(&fe->netdev_nb);
 	if (ret)
-		goto stop_bridge;
+		goto stop_mcast_l3;
 
 	rtl_fe_debugfs_init(fe);
 	return fe;
 
-stop_bridge:
+stop_mcast_l3:
+	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
 exit_subsystems:
 	rtl_fe_cls_exit(fe);
@@ -3881,6 +3911,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
+	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
 	mutex_lock(&fe->lock);
 	rtl_fe_disable_locked(fe);
@@ -3903,6 +3934,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	list_for_each_entry_safe(flow, flow_next, &fe->flows, list) {
 		list_del_init(&flow->retry);
 		list_del_init(&flow->bridge_list);
+		list_del_init(&flow->mcast_l3_list);
 		list_del(&flow->list);
 		kfree(flow);
 	}

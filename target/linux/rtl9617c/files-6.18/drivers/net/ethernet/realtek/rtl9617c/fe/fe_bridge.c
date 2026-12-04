@@ -17,6 +17,7 @@
 
 #include "fe_priv.h"
 #include "fe_mcast.h"
+#include "fe_mcast_l3.h"
 #include "rtl9617c_itu.h"
 
 #define FE_BRIDGE_PENDING	256
@@ -694,6 +695,7 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 		if (blocking)
 			rtl_fe_mcast_mdb_event(bridge->fe, event, ptr);
 		rtl_fe_bridge_invalidate(bridge, true);
+		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
 		break;
 	case SWITCHDEV_PORT_ATTR_SET: {
 		const struct switchdev_notifier_port_attr_info *info = ptr;
@@ -705,6 +707,7 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 			dev_dbg(bridge->fe->dev,
 				"mcast: PORT_MROUTER attribute not offloaded\n");
 		rtl_fe_bridge_invalidate(bridge, true);
+		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
 		break;
 	}
 	}

@@ -779,7 +779,7 @@ bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const u8 *addr, u16 vid,
 			if (group->vid != vid ||
 			    !ether_addr_equal(group->addr, addr))
 				continue;
-			if (group->host_member)
+			if (group->host_member || group->non_hw_users)
 				break;
 			count = (u8)rtl_fe_mcast_mask_weight(group->ports);
 			if (count)
@@ -1010,12 +1010,15 @@ static int rtl_fe_mcast_mmshp_init(struct rtl_fe *fe)
 
 /*
  * Program the L2FE / L2TM / MCE replication datapath used by L3FE MC=1 flows:
- *   L3FE (mc_port 0x1b) -> NIRX_L3FE_DEMUX (2=L2FE) -> L2FE PDPID_MAP[0x1b]=11
- *   -> L2TM ES port 11 -> NI_HV_MCE (0xaa60..0xaa6c) -> L2FE ARB MC FIB (0x1634)
- *   -> L2FE PLC/PLE -> L2TM egress LAN/PON ports.
+ *   L3FE (mc_port 0x20 in 0x30a4[17:12]) -> NIRX_L3FE_DEMUX_CFG2[32]=2 (L2FE)
+ *   -> L2FE PP DPB (ldpid_pattern=4 matching 0x20..0x27, sets fe_bypass=1 and
+ *      remaps ldpid=0x1b so L2FE skips FDB/PLE and preserves L3FE mcgid)
+ *   -> L2FE PDPID_MAP[0x1b]=11 -> L2TM ES port 11 -> NI_HV_MCE (0xaa60..0xaa6c)
+ *   -> L2FE ARB MC FIB (0x1634) -> L2FE PLC/PLE -> L2TM egress LAN/PON ports.
  *
- * Matches OEM ca-ne.ko aal_port_init / aal_arb_init / aal_ni_init defaults
- * while leaving unicast L3FE and L2FE PONCLE rules untouched.
+ * Matches OEM fc_8277c.ko / fc_mgr.ko (rtk_8277c_asic_l2fe_init / l3qm_init /
+ * l3fe_init) and ca-ne.ko defaults while leaving unicast L3FE, GPON deep_q=1
+ * GEMID mapping (DPQ_DEMUX_CFG2[32]=0), and L2FE PONCLE rules untouched.
  */
 int rtl_fe_mcast_prepare(struct rtl_fe *fe)
 {
@@ -1035,6 +1038,29 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe)
 	rtl_fe_rmw(fe, RTL_NI_GLB_NIRX_L3FE_DEMUX_CFG1,
 		   RTL_NI_DEMUX_CFG1_MC_MASK,
 		   FIELD_PREP(RTL_NI_DEMUX_CFG1_MC_MASK, RTL_NI_DEMUX_L2FE));
+	rtl_fe_rmw(fe, RTL_NI_GLB_NIRX_L3FE_DEMUX_CFG2,
+		   RTL_NI_DEMUX_CFG2_MC_MASK,
+		   FIELD_PREP(RTL_NI_DEMUX_CFG2_MC_MASK, RTL_NI_DEMUX_L2FE));
+	rtl_fe_rmw(fe, RTL_NI_GLB_NIRX_L3FE_DPQ_DEMUX_CFG2,
+		   RTL_NI_DEMUX_CFG2_MC_MASK,
+		   FIELD_PREP(RTL_NI_DEMUX_CFG2_MC_MASK, RTL_NI_DEMUX_L3QM));
+
+	rtl_fe_rmw(fe, RTL_L2FE_PP_DPB_CTRL, RTL_L2FE_PP_DPB_LDPID_PATTERN,
+		   FIELD_PREP(RTL_L2FE_PP_DPB_LDPID_PATTERN,
+			      RTL_FE_MC_DPB_PATTERN));
+	for (i = 0; i < RTL_FE_MC_DPB_ENTRIES; i++) {
+		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_DATA,
+			     RTL_L2FE_PP_DPB_BYPASS |
+			     FIELD_PREP(RTL_L2FE_PP_DPB_LDPID,
+					RTL_FE_MC_LDPID) |
+			     FIELD_PREP(RTL_L2FE_PP_DPB_COS, 0));
+		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_ACCESS,
+			     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE |
+			     i);
+		ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PP_DPB_CFG_ACCESS);
+		if (ret)
+			return ret;
+	}
 
 	for (i = 0; i < 4; i++) {
 		rtl_fe_write(fe, RTL_L2FE_ARB_PDPID_MAP_TBL_DATA,
@@ -1173,6 +1199,63 @@ static bool rtl_fe_mcast_mask_empty(const u8 ports[RTL_FE_MCAST_MASK_BYTES])
 	return true;
 }
 
+bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const u8 *addr, u16 vid,
+			       u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       bool *blocked)
+{
+	struct rtl_fe_mcast_group *group;
+	struct rtl_fe_mcast *m;
+	bool found = false, is_blocked = false;
+
+	if (ports)
+		memset(ports, 0, RTL_FE_MCAST_MASK_BYTES);
+	if (blocked)
+		*blocked = false;
+	if (!fe || !fe->mcast || !addr)
+		return false;
+
+	m = fe->mcast;
+	mutex_lock(&m->lock);
+	list_for_each_entry(group, &m->groups, list) {
+		if (group->vid != vid ||
+		    !ether_addr_equal(group->addr, addr))
+			continue;
+		is_blocked = group->host_member || group->non_hw_users;
+		if (!is_blocked && !rtl_fe_mcast_mask_empty(group->ports)) {
+			if (ports)
+				memcpy(ports, group->ports,
+				       RTL_FE_MCAST_MASK_BYTES);
+			found = true;
+		}
+		break;
+	}
+	mutex_unlock(&m->lock);
+
+	if (blocked)
+		*blocked = is_blocked;
+	return found;
+}
+
+int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
+			       const u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       u16 *hw_index)
+{
+	struct rtl_fe_mcast *m;
+	int ret;
+
+	if (!fe || !fe->mcast || !ports)
+		return -ENODEV;
+	m = fe->mcast;
+	mutex_lock(&m->lock);
+	ret = rtl_fe_mcast_ready_locked(fe);
+	if (!ret)
+		ret = rtl_fe_mcast_program_ports_locked(fe, mcgid, ports);
+	if (!ret && hw_index)
+		*hw_index = m->mcgid[mcgid].hw_index;
+	mutex_unlock(&m->lock);
+	return ret;
+}
+
 bool rtl_fe_mcast_is_data_mac(const u8 *mac)
 {
 	if (!is_multicast_ether_addr(mac) || is_broadcast_ether_addr(mac))
@@ -1212,7 +1295,7 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 	struct rtl_fe_port *port;
 	struct rtl_fe_mcast *m;
 	unsigned int source = RTL_FE_MCAST_PORTS;
-	bool is_host;
+	bool is_host, is_non_hw = false;
 	u16 mcgid;
 	int ret;
 
@@ -1238,14 +1321,16 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 			dev = vlan_dev_real_dev(dev);
 
 		/* Resolve the physical NI port before taking the manager lock;
-		 * the FE port list is protected by fe->lock.
+		 * the FE port list is protected by fe->lock.  Non-NI bridge
+		 * ports (e.g. Wi-Fi or veth) are tracked via non_hw_users so
+		 * hardware offload falls back cleanly to CPU when they join.
 		 */
 		mutex_lock(&fe->lock);
 		port = rtl_fe_port_find(fe, dev);
 		source = port ? port->source : RTL_FE_MCAST_PORTS;
 		mutex_unlock(&fe->lock);
 		if (source >= RTL_FE_MCAST_PORTS)
-			return;
+			is_non_hw = true;
 	}
 
 	/* Groups are keyed by (MAC, VID) only.  The L2 multicast table is
@@ -1282,6 +1367,8 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 		}
 		if (is_host) {
 			found->host_member = true;
+		} else if (is_non_hw) {
+			found->non_hw_users++;
 		} else {
 			rtl_fe_mcast_port_set(found->ports, source);
 			if (mcast_hw && !rtl_fe_mcast_ready_locked(fe))
@@ -1292,12 +1379,16 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 	} else {
 		if (!found)
 			goto unlock;
-		if (is_host)
+		if (is_host) {
 			found->host_member = false;
-		else
+		} else if (is_non_hw) {
+			if (found->non_hw_users)
+				found->non_hw_users--;
+		} else {
 			rtl_fe_mcast_port_clear(found->ports, source);
+		}
 		if (rtl_fe_mcast_mask_empty(found->ports) &&
-		    !found->host_member) {
+		    !found->host_member && !found->non_hw_users) {
 			ret = rtl_fe_mcast_free_locked(fe, found->mcgid);
 			if (ret)
 				dev_warn(fe->dev,
@@ -1307,7 +1398,7 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 				mdb->addr, mdb->vid, found->mcgid);
 			list_del(&found->list);
 			kfree(found);
-		} else if (!is_host && mcast_hw &&
+		} else if (!is_host && !is_non_hw && mcast_hw &&
 			   !rtl_fe_mcast_ready_locked(fe)) {
 			if (rtl_fe_mcast_mask_empty(found->ports))
 				rtl_fe_mcast_group_clear(fe, found->mcgid);
@@ -1356,7 +1447,7 @@ void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev)
 								  group->ports);
 			continue;
 		}
-		if (group->host_member) {
+		if (group->host_member || group->non_hw_users) {
 			if (mcast_hw && !rtl_fe_mcast_ready_locked(fe))
 				rtl_fe_mcast_group_clear(fe, group->mcgid);
 			continue;
@@ -1442,6 +1533,32 @@ static int rtl_fe_mcast_show(struct seq_file *s, void *unused)
 		   rtl_fe_read(fe, RTL_FE_MCE_LAST_OUT_HDR2),
 		   rtl_fe_read(fe, RTL_FE_MCE_LAST_OUT_HDR1),
 		   rtl_fe_read(fe, RTL_FE_MCE_LAST_OUT_HDR0));
+	{
+		u32 dpb0 = 0, l3pe_lo, l3pe_hi;
+
+		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_ACCESS,
+			     RTL_NI_INDIRECT_ACCESS | 0);
+		if (!rtl_fe_mcast_wait(fe, RTL_L2FE_PP_DPB_CFG_ACCESS))
+			dpb0 = rtl_fe_read(fe, RTL_L2FE_PP_DPB_CFG_DATA);
+		rtl_fe_write(fe, RTL_FE_GLB_DBG_SEL, RTL_FE_L3FE_PE_HDRA_LO);
+		l3pe_lo = rtl_fe_read(fe, RTL_FE_GLB_DBG_DATA);
+		rtl_fe_write(fe, RTL_FE_GLB_DBG_SEL, RTL_FE_L3FE_PE_HDRA_HI);
+		l3pe_hi = rtl_fe_read(fe, RTL_FE_GLB_DBG_DATA);
+		seq_printf(s,
+			   "mc_pipe: cfg0=0x%08x ctrl=0x%08x demux2=0x%08x dpq2=0x%08x dpb=0x%x/0x%03x l3pe=%08x:%08x l2pp=%08x:%08x l2pe=%08x:%08x l2tm=%08x:%08x\n",
+			   rtl_fe_read(fe, RTL_FE_TABLE_CFG0),
+			   rtl_fe_read(fe, RTL_FE_CONTROL),
+			   rtl_fe_read(fe, RTL_NI_GLB_NIRX_L3FE_DEMUX_CFG2),
+			   rtl_fe_read(fe, RTL_NI_GLB_NIRX_L3FE_DPQ_DEMUX_CFG2),
+			   rtl_fe_read(fe, RTL_L2FE_PP_DPB_CTRL), dpb0,
+			   l3pe_lo, l3pe_hi,
+			   rtl_fe_read(fe, RTL_L2FE_PP_HDRA_LO),
+			   rtl_fe_read(fe, RTL_L2FE_PP_HDRA_HI),
+			   rtl_fe_read(fe, RTL_L2FE_PE_HDRA_LO),
+			   rtl_fe_read(fe, RTL_L2FE_PE_HDRA_HI),
+			   rtl_fe_read(fe, RTL_L2TM_BM_TX_HDRA_LO),
+			   rtl_fe_read(fe, RTL_L2TM_BM_TX_HDRA_HI));
+	}
 	seq_puts(s, "mcgid bitmap:");
 	for (i = 0; i < BITS_TO_LONGS(RTL_FE_MCAST_MCGIDS); i++)
 		seq_printf(s, " %016lx", m->mcgids[i]);
@@ -1473,9 +1590,10 @@ static int rtl_fe_mcast_show(struct seq_file *s, void *unused)
 			   cfg.c_vlan_cmd, cfg.c_vid);
 	}
 	list_for_each_entry(group, &m->groups, list) {
-		seq_printf(s, "group %pM vid=%u mcgid=%u mce=%u host=%u ports=",
+		seq_printf(s, "group %pM vid=%u mcgid=%u mce=%u host=%u non_hw=%u ports=",
 			   group->addr, group->vid, group->mcgid,
-			   m->mcgid[group->mcgid].hw_index, group->host_member);
+			   m->mcgid[group->mcgid].hw_index, group->host_member,
+			   group->non_hw_users);
 		for (i = 0; i < RTL_FE_MCAST_MASK_BYTES; i++)
 			seq_printf(s, "%02x", group->ports[i]);
 		seq_putc(s, '\n');

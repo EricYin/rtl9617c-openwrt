@@ -9,6 +9,7 @@ rtl9617c-ni-y := ni/ni_main.o ni/ni_port.o ni/ni_dma.o ni/ni_qm.o \
 		 ni/ni_pie.o ni/ni_wifi.o
 rtl9617c-ni-$(CONFIG_RTL9617C_FE) += fe/fe_main.o fe/fe_hw.o fe/fe_itu.o \
 				     fe/fe_bridge.o fe/fe_mcast.o \
+				     fe/fe_mcast_l3.o \
 				     fe/fe_napt6.o fe/fe_tunnel.o fe/fe_cls.o
 
 obj-$(CONFIG_RTL9617C_WIFI) += rtl9617c-wifi.o

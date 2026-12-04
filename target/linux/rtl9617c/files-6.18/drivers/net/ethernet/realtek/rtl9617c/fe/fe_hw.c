@@ -172,7 +172,8 @@ static void rtl_fe_action_pack(u32 *words, unsigned int word_count,
 			       action->egress_interface, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_IP_TTL_DEC, l3, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_IP_TTL_ZERO_DISCARD_EN, l3, napt6);
-	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX_VLD, l3, napt6);
+	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX_VLD,
+			       l3 && !action->mcast, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX, action->mac_da_index,
 			       napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_CHK_MSK_PTR, action->check_mask,

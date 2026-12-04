@@ -41,6 +41,7 @@
 struct rtl_fe_bridge;
 struct rtl_fe_cls_state;
 struct rtl_fe_mcast;
+struct rtl_fe_mcast_l3;
 struct rtl_fe_napt6;
 struct rtl_fe_tunnel;
 struct rtl_itu_paths;
@@ -112,6 +113,7 @@ struct rtl_fe_flow {
 	struct list_head list;
 	struct list_head retry;
 	struct list_head bridge_list;
+	struct list_head mcast_l3_list;
 	struct rcu_head rcu;
 	unsigned long cookie;
 	unsigned long lastused;
@@ -147,7 +149,10 @@ struct rtl_fe_flow {
 	u8 bridge_tags;
 	struct rtl_fe_bridge_tag bridge_tag[2];
 	bool mcast;
+	bool mcast_l3;
+	u16 mcast_mcgid;
 	u16 mcast_hw_index;
+	void *mcast_l3_meta;
 	bool source_owned;
 	bool interface_owned;
 	bool mtu_owned;
@@ -246,6 +251,7 @@ struct rtl_fe {
 	struct list_head wifi_peers;
 	struct list_head retries;
 	struct list_head bridge_flows;
+	struct list_head mcast_l3_flows;
 	struct list_head dest_macs;
 	struct list_head blocks;
 	struct rhashtable cookies;
@@ -293,6 +299,7 @@ struct rtl_fe {
 	struct rtl_fe_bridge *bridge;
 	struct rtl_fe_cls_state *cls;
 	struct rtl_fe_mcast *mcast;
+	struct rtl_fe_mcast_l3 *mcast_l3;
 	struct rtl_fe_napt6 *napt6;
 	struct rtl_fe_tunnel *tunnel;
 	struct dentry *debugfs;

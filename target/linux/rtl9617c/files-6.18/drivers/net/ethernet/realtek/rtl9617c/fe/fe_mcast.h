@@ -123,6 +123,7 @@ struct rtl_fe_mcast_group {
 	u16 vid;
 	u16 mcgid;
 	bool host_member;
+	u16 non_hw_users;
 	u8 ports[RTL_FE_MCAST_MASK_BYTES];
 };
 
@@ -156,6 +157,12 @@ bool rtl_fe_mcast_is_data_mac(const u8 *mac);
 bool rtl_fe_mcast_hw_enabled(void);
 bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const u8 *addr, u16 vid,
 			    u16 *hw_index, u8 *port_count);
+bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const u8 *addr, u16 vid,
+			       u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       bool *blocked);
+int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
+			       const u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       u16 *hw_index);
 void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr);
 void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev);
 void rtl_fe_mcast_debugfs_init(struct rtl_fe *fe);

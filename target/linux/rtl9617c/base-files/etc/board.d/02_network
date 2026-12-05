@@ -12,7 +12,8 @@ rtl9617c_setup_interfaces()
 
 	case "$board" in
 	youhua,pt1500-h10-2p5g|\
-	youhua,pt1500-h01-2p5g)
+	youhua,pt1500-h01-2p5g|\
+	youhua,pt1570-h10-cu-2p5g)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
 	tianyi,tyfza1-2p5g)

@@ -11,6 +11,13 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 
+#define TAURUS_MDIO_CFG			0x00
+#define TAURUS_MDIO_CFG_MANUAL		BIT(0)
+#define TAURUS_MDIO_CFG_PRESCALE	GENMASK(31, 16)
+#define TAURUS_MDIO_REF_CLK_HZ		125000000U
+#define TAURUS_MDIO_DEFAULT_FREQ_HZ	2500000U
+#define TAURUS_MDIO_MIN_FREQ_HZ		1000U
+#define TAURUS_MDIO_MAX_FREQ_HZ		20000000U
 #define TAURUS_MDIO_ADDR		0x04
 #define TAURUS_MDIO_ADDR_PHY		GENMASK(4, 0)
 #define TAURUS_MDIO_ADDR_REG		GENMASK(12, 8)
@@ -26,12 +33,11 @@
 #define TAURUS_MDIO_CTRL_DONE		BIT(0)
 #define TAURUS_MDIO_CTRL_START		BIT(7)
 /*
- * Clause 45 MDIO frames on Taurus take ~200-300 us. Polling at 1 us forces
- * usleep_range(1, 1) to fire hundreds of hrtimer wakeups per transfer (~10k+
- * arch_timer IRQs/s during 1 Hz PHY state-machine polls). 100 us yields
- * usleep_range(26, 100), cutting timer wakeups by ~50x with negligible delay.
+ * At the default 2.5 MHz MDC clock, a 64-bit Clause-22 or Clause-45 phase takes
+ * ~26 us. Polling at 120 us yields usleep_range(31, 120) so almost every
+ * transfer completes on the very first wakeup without busy-waiting.
  */
-#define TAURUS_MDIO_POLL_US		100
+#define TAURUS_MDIO_POLL_US		120
 #define TAURUS_MDIO_TIMEOUT_US		50000
 
 #define TAURUS_GPHY_PHY_SHIFT		7
@@ -145,6 +151,34 @@ static int taurus_mdio_write_c45(struct mii_bus *bus, int addr, int devad,
 	return taurus_mdio_c45(bus->priv, addr, devad, regnum, val, false);
 }
 
+static void taurus_mdio_set_clock(struct device *dev, struct taurus_mdio *mdio)
+{
+	u32 target_hz = TAURUS_MDIO_DEFAULT_FREQ_HZ;
+	u32 old_cfg, new_cfg, old_pre, pre_scale;
+	u32 old_hz, actual_hz, div;
+
+	of_property_read_u32(dev->of_node, "clock-frequency", &target_hz);
+	target_hz = clamp_t(u32, target_hz, TAURUS_MDIO_MIN_FREQ_HZ,
+			    TAURUS_MDIO_MAX_FREQ_HZ);
+
+	div = DIV_ROUND_UP(TAURUS_MDIO_REF_CLK_HZ, 2U * target_hz);
+	pre_scale = clamp_t(u32, div ? div - 1 : 0, 0U, 0xffffU);
+
+	old_cfg = readl(mdio->base + TAURUS_MDIO_CFG);
+	old_pre = FIELD_GET(TAURUS_MDIO_CFG_PRESCALE, old_cfg);
+	old_hz = TAURUS_MDIO_REF_CLK_HZ / (2U * (old_pre + 1U));
+
+	new_cfg = (old_cfg & ~TAURUS_MDIO_CFG_PRESCALE) |
+		  FIELD_PREP(TAURUS_MDIO_CFG_PRESCALE, pre_scale) |
+		  TAURUS_MDIO_CFG_MANUAL;
+	writel(new_cfg, mdio->base + TAURUS_MDIO_CFG);
+	usleep_range(1000, 2000);
+
+	actual_hz = TAURUS_MDIO_REF_CLK_HZ / (2U * (pre_scale + 1U));
+	dev_info(dev, "MDIO clock %u Hz -> %u Hz (prescale %u -> %u, cfg 0x%08x -> 0x%08x)\n",
+		 old_hz, actual_hz, old_pre, pre_scale, old_cfg, new_cfg);
+}
+
 static int taurus_mdio_probe(struct platform_device *pdev)
 {
 	const struct taurus_mdio_data *data;
@@ -168,6 +202,8 @@ static int taurus_mdio_probe(struct platform_device *pdev)
 	mdio->gphy = devm_platform_ioremap_resource_byname(pdev, "gphy");
 	if (IS_ERR(mdio->gphy))
 		return PTR_ERR(mdio->gphy);
+
+	taurus_mdio_set_clock(dev, mdio);
 
 	bus->name = "taurus-mdio";
 	bus->parent = dev;

@@ -57,19 +57,6 @@ index 6a67a31..d892b72 100644
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->tx_wait_work);
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_work);
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_ps_work);
-diff --git a/drivers/net/wireless/realtek/rtw89/core.c.orig b/drivers/net/wireless/realtek/rtw89/core.c.orig
-index 50cd200..6a67a31 100644
---- a/drivers/net/wireless/realtek/rtw89/core.c.orig
-+++ b/drivers/net/wireless/realtek/rtw89/core.c.orig
-@@ -7536,6 +7536,8 @@ static int rtw89_core_register_hw(struct rtw89_dev *rtwdev)
- 		return ret;
- 	}
- 
-+	wiphy_read_of_freq_limits(hw->wiphy);
-+
- 	ret = rtw89_regd_setup(rtwdev);
- 	if (ret) {
- 		rtw89_err(rtwdev, "failed to set up regd\n");
 diff --git a/drivers/net/wireless/realtek/rtw89/fw.c b/drivers/net/wireless/realtek/rtw89/fw.c
 index d6a594b..31ae036 100644
 --- a/drivers/net/wireless/realtek/rtw89/fw.c

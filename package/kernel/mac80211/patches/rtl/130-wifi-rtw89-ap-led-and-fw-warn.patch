@@ -1,19 +1,17 @@
 From: crysister <37686966+crysister@users.noreply.github.com>
-Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN warning
+Subject: [PATCH] wifi: rtw89: add DT-driven AP GPIO LEDs and silence missing WoWLAN warning
 
 1. AP firmware images (rtw8852c_ap_fw.bin / rtw8192xb_ap_fw.bin) omit the
    WoWLAN sub-image by design. Pass rtw89_is_ap_fw(rtwdev) as `nowarn` when
    probing WoWLAN firmware so boot logs stay clean.
-2. Register `LED_WLAN_5G` (RTL8852C) and `LED_WLAN_2G` (RTL8192XB) LED class
-   devices on AP-firmware boards using the chips' GPIO8 push-pull active-low
-   output (R_AX_GPIO8_15_FUNC_SEL[3:0]=0xf, R_AX_GPIO_EXT_CTRL+2=0x0101,
-   R_AX_GPIO_EXT_CTRL+1 bit 0 = !on), allowing userspace `pon-leds.uc` to
-   bind `netdev` link/rx/tx triggers automatically.
+2. Register AP-firmware Wi-Fi LEDs from the PCIe device-tree `leds` child
+   node (`reg`, `label`, `active-low`) using `led_classdev_register_ext()`
+   with power-on and SER state guards.
 
 ---
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
-@@ -7621,6 +7621,69 @@ static void rtw89_core_unregister_hw(struct rtw89_dev *rtwdev)
+@@ -7621,6 +7621,107 @@ static void rtw89_core_unregister_hw(struct rtw89_dev *rtwdev)
  	ieee80211_unregister_hw(hw);
  }
  
@@ -22,15 +20,32 @@ Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN 
 +				     enum led_brightness brightness)
 +{
 +	struct rtw89_dev *rtwdev = container_of(cdev, struct rtw89_dev, ap_led);
++	unsigned int bit;
++	u32 func_reg;
++	u8 func_mask;
++	bool drive_high;
 +
 +	mutex_lock(&rtwdev->ap_led_lock);
-+	/* Route software LED0 to GPIO8 in push-pull active-low mode */
-+	rtw89_write8_set(rtwdev, R_AX_GPIO8_15_FUNC_SEL, 0x0f);
-+	rtw89_write16_set(rtwdev, R_AX_GPIO_EXT_CTRL + 2, 0x0101);
-+	if (brightness == LED_OFF)
-+		rtw89_write8_set(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(0));
++	if (!test_bit(RTW89_FLAG_POWERON, rtwdev->flags) ||
++	    test_bit(RTW89_FLAG_CRASH_SIMULATING, rtwdev->flags) ||
++	    test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags)) {
++		mutex_unlock(&rtwdev->ap_led_lock);
++		return 0;
++	}
++
++	bit = rtwdev->ap_led_gpio - 8;
++	func_reg = R_AX_GPIO8_15_FUNC_SEL + (bit / 2);
++	func_mask = 0x0f << ((bit & 1) ? 4 : 0);
++	drive_high = rtwdev->ap_led_active_low ?
++		     (brightness == LED_OFF) : (brightness != LED_OFF);
++
++	rtw89_write8_set(rtwdev, func_reg, func_mask);
++	rtw89_write16_set(rtwdev, R_AX_GPIO_EXT_CTRL + 2,
++			  BIT(bit) | BIT(8 + bit));
++	if (drive_high)
++		rtw89_write8_set(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(bit));
 +	else
-+		rtw89_write8_clr(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(0));
++		rtw89_write8_clr(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(bit));
 +	mutex_unlock(&rtwdev->ap_led_lock);
 +
 +	return 0;
@@ -38,30 +53,51 @@ Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN 
 +
 +static void rtw89_ap_led_register(struct rtw89_dev *rtwdev)
 +{
-+	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
-+	const char *name;
++	struct device_node *leds_np, *child;
++	struct led_init_data init_data = {};
++	const char *label = NULL;
++	u32 gpio = 0;
++	bool found = false;
 +	int ret;
 +
-+	if (!rtw89_is_ap_fw(rtwdev))
++	if (!rtw89_is_ap_fw(rtwdev) || !rtwdev->dev->of_node)
 +		return;
 +
-+	if (chip_id == RTL8852C)
-+		name = "LED_WLAN_5G";
-+	else if (chip_id == RTL8192XB)
-+		name = "LED_WLAN_2G";
-+	else
++	leds_np = of_get_child_by_name(rtwdev->dev->of_node, "leds");
++	if (!leds_np)
 +		return;
++
++	for_each_available_child_of_node(leds_np, child) {
++		if (!of_property_read_u32(child, "reg", &gpio) &&
++		    gpio >= 8 && gpio < 16) {
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		of_node_put(leds_np);
++		return;
++	}
 +
 +	mutex_init(&rtwdev->ap_led_lock);
-+	rtw89_ap_led_set_blocking(&rtwdev->ap_led, LED_OFF);
-+	rtwdev->ap_led.name = name;
++	rtwdev->ap_led_gpio = gpio;
++	rtwdev->ap_led_active_low = of_property_read_bool(child, "active-low");
++	if (of_property_read_string(child, "label", &label))
++		label = devm_kasprintf(rtwdev->dev, GFP_KERNEL,
++				       "rtw89-%s:wlan", dev_name(rtwdev->dev));
++
++	rtwdev->ap_led.name = label;
 +	rtwdev->ap_led.max_brightness = 1;
 +	rtwdev->ap_led.brightness = LED_OFF;
 +	rtwdev->ap_led.brightness_set_blocking = rtw89_ap_led_set_blocking;
++	init_data.fwnode = of_fwnode_handle(child);
++	init_data.default_label = label;
 +
-+	ret = led_classdev_register(rtwdev->dev, &rtwdev->ap_led);
++	ret = led_classdev_register_ext(rtwdev->dev, &rtwdev->ap_led, &init_data);
++	of_node_put(child);
++	of_node_put(leds_np);
 +	if (ret) {
-+		rtw89_warn(rtwdev, "failed to register LED %s: %d\n", name, ret);
++		rtw89_warn(rtwdev, "failed to register LED %s: %d\n", label, ret);
 +		return;
 +	}
 +	rtwdev->ap_led_registered = true;
@@ -83,7 +119,7 @@ Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN 
  int rtw89_core_register(struct rtw89_dev *rtwdev)
  {
  	int ret;
-@@ -7633,6 +7696,7 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
+@@ -7633,6 +7722,7 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
  
  	rtw89_phy_dm_init_data(rtwdev);
  	rtw89_debugfs_init(rtwdev);
@@ -91,7 +127,7 @@ Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN 
  
  	return 0;
  }
-@@ -7640,6 +7704,7 @@ EXPORT_SYMBOL(rtw89_core_register);
+@@ -7640,6 +7730,7 @@ EXPORT_SYMBOL(rtw89_core_register);
  
  void rtw89_core_unregister(struct rtw89_dev *rtwdev)
  {
@@ -101,21 +137,24 @@ Subject: [PATCH] wifi: rtw89: add AP-mode GPIO8 LEDs and silence missing WoWLAN 
  	rtw89_debugfs_deinit(rtwdev);
 --- a/drivers/net/wireless/realtek/rtw89/core.h
 +++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,8 @@
  #include <linux/dmi.h>
  #include <linux/firmware.h>
  #include <linux/iopoll.h>
 +#include <linux/leds.h>
++#include <linux/of.h>
  #include <linux/workqueue.h>
  #include <net/mac80211.h>
  
-@@ -6617,6 +6618,12 @@ struct rtw89_dev {
+@@ -6617,6 +6619,14 @@ struct rtw89_dev {
  	struct rtw89_debugfs *debugfs;
  	struct rtw89_vif *pure_monitor_mode_vif;
  
 +#ifdef CONFIG_LEDS_CLASS
 +	struct mutex ap_led_lock;
 +	struct led_classdev ap_led;
++	u8 ap_led_gpio;
++	bool ap_led_active_low;
 +	bool ap_led_registered;
 +#endif
 +

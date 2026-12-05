@@ -58,11 +58,12 @@ new file mode 100644
 index 0000000..9288806
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
-@@ -0,0 +1,3093 @@
+@@ -0,0 +1,3096 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* Copyright(c) 2019-2022  Realtek Corporation
 + */
 +
++#include <linux/of.h>
 +#include "chan.h"
 +#include "coex.h"
 +#include "debug.h"
@@ -638,7 +639,9 @@ index 0000000..9288806
 +	efuse->valid = is_valid_ether_addr(efuse->addr);
 +	rtw8192xb_efuse_parsing_tssi(rtwdev, map);
 +
-+	if (rtw89_is_ap_fw(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev) &&
++	    !of_property_read_bool(rtwdev->dev->of_node,
++				   "realtek,preserve-xtal-trim"))
 +		efuse->xtal_cap = 0x7f;
 +
 +	cal = rtw89_factory_cal_get(rtwdev);

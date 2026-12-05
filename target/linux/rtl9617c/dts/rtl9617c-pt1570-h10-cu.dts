@@ -234,6 +234,7 @@
 		compatible = "pci10ec,c852";
 		reg = <0x0000 0 0 0 0>;
 		realtek,ap-firmware;
+		realtek,preserve-xtal-si-ctrl;
 		realtek,rfe-type = <54>;
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_5g>;
@@ -251,6 +252,7 @@
 	wifi@0,0 {
 		compatible = "pci10ec,0192";
 		reg = <0x0000 0 0 0 0>;
+		realtek,preserve-xtal-trim;
 		realtek,rfe-type = <50>;
 		nvmem-cells = <&wifi_cal_2g>;
 		nvmem-cell-names = "wifi-calibration";

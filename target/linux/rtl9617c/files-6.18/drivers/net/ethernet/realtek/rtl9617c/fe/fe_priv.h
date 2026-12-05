@@ -26,6 +26,7 @@
  */
 #define FE_INTERFACES			32
 #define FE_COUNTERS			32
+#define FE_ACCT_MAX_DEVS		3
 #define FE_TUNNEL_EIF_RESERVE		8
 #define FE_SOURCE_MACS			15
 #define FE_LAN_PORTS			5
@@ -89,12 +90,36 @@ struct rtl_fe_dest_mac {
 	bool ready;
 };
 
+struct rtl_fe_acct_dev {
+	int ifindex;
+	u8 trim;
+};
+
+struct rtl_fe_acct_chain {
+	u8 count;
+	struct rtl_fe_acct_dev devs[FE_ACCT_MAX_DEVS];
+};
+
+struct rtl_fe_rx_acct {
+	struct rtl_fe_acct_chain chain;
+	unsigned int users;
+	u64 rx_bytes_prev;
+	u32 rx_packets_prev;
+	u64 total_bytes;
+	u64 total_packets;
+};
+
 struct rtl_fe_interface {
 	unsigned int users;
 	u32 saved;
 	unsigned int source_mac;
 	unsigned int pppoe;
 	bool counted;
+	struct rtl_fe_acct_chain acct;
+	u64 tx_bytes_prev;
+	u32 tx_packets_prev;
+	u64 total_bytes;
+	u64 total_packets;
 };
 
 struct rtl_fe_mtu {
@@ -177,6 +202,9 @@ struct rtl_fe_flow {
 	u8 dual_index;
 	u16 l2tp_alt_sport;
 	bool mirror_flow;
+	u8 rx_acct_idx;
+	bool rx_acct_owned;
+	bool hw_counted;
 	bool counted;
 	bool hashed;
 	bool published;
@@ -233,6 +261,8 @@ struct rtl_fe_rule {
 	u8 ethernet_bytes;
 	u8 source[ETH_ALEN];
 	u8 destination[ETH_ALEN];
+	struct rtl_fe_acct_chain in_acct;
+	struct rtl_fe_acct_chain out_acct;
 };
 
 struct rtl_fe {
@@ -246,6 +276,7 @@ struct rtl_fe {
 	void __iomem *axi;
 	struct mutex lock;
 	struct delayed_work cleanup_work;
+	struct delayed_work acct_work;
 	struct list_head ports;
 	struct list_head flows;
 	struct list_head wifi_peers;
@@ -293,6 +324,7 @@ struct rtl_fe {
 	u32 map_saved[FE_LPB_ENTRIES][4];
 	struct rtl_fe_mac source_macs[FE_SOURCE_MACS];
 	struct rtl_fe_interface interfaces[FE_INTERFACES];
+	struct rtl_fe_rx_acct rx_acct[FE_INTERFACES];
 	struct rtl_fe_mtu mtus[FE_MTUS];
 	struct rtl_itu_paths *itu_paths;
 	struct net_device *itu_netdev;

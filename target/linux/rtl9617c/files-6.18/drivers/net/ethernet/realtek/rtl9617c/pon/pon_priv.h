@@ -68,6 +68,10 @@ void rtl_omci_prefix(unsigned char prefix[16], unsigned int wire_length,
 		     unsigned char priority);
 int rtl_omci_mic(struct rtl9617c_pon *pon, u8 direction, const u8 *data,
 		 unsigned int bytes, u8 mic[4]);
+void rtl_pon_mib_init(struct rtl9617c_pon *pon);
+void rtl_pon_mib_stop(struct rtl9617c_pon *pon);
+void rtl_pon_mib_get_stats64(struct rtl9617c_pon *pon, struct net_device *dev,
+			     struct rtnl_link_stats64 *stats);
 
 /*
  * Register window map. Each name is "<window>_<offset>": the offset is

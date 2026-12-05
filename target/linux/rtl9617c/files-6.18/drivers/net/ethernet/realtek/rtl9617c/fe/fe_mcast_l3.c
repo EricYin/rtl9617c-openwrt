@@ -755,6 +755,17 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	ether_addr_copy(data.destination, pkt->dmac);
 	data.mtu = eg.mtu;
 	data.ethernet_bytes = ETH_HLEN + VLAN_HLEN * eg.vlan_cnt;
+	if (in_dev != in_real) {
+		data.in_acct.count = 1;
+		data.in_acct.devs[0].ifindex = in_dev->ifindex;
+		data.in_acct.devs[0].trim = ETH_HLEN + VLAN_HLEN * in_vlan_cnt;
+	}
+	if (eg.out_dev && eg.out_dev != eg.first_port->netdev) {
+		data.out_acct.count = 1;
+		data.out_acct.devs[0].ifindex = eg.out_dev->ifindex;
+		data.out_acct.devs[0].trim = is_vlan_dev(eg.out_dev) ?
+					     VLAN_HLEN * eg.vlan_cnt : 0;
+	}
 
 	ret = rtl_fe_itu_rule(&data);
 	if (ret) {

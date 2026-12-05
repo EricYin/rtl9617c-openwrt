@@ -1169,6 +1169,14 @@ int rtl_fe_smac_write(struct rtl_fe *fe, unsigned int index,
 				  RTL_FE_CAM_DATA, words, RTL_FE_SMAC_WORDS);
 }
 
+int rtl_fe_rx_counter_read(struct rtl_fe *fe, unsigned int index,
+			   u32 words[RTL_FE_RX_COUNTER_WORDS])
+{
+	return rtl_fe_table_read(fe, RTL_FE_RX_COUNTER_CMD, index,
+				 RTL_FE_RX_COUNTER_DATA, words,
+				 RTL_FE_RX_COUNTER_WORDS);
+}
+
 int rtl_fe_counter_read(struct rtl_fe *fe, unsigned int index,
 			u32 words[RTL_FE_COUNTER_WORDS])
 {

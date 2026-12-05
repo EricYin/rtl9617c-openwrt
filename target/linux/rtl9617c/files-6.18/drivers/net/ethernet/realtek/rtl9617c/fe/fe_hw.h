@@ -54,6 +54,7 @@
 #define RTL_FE_CLS_MCGID_L3FE		16
 #define RTL_FE_FDB_WORDS		4
 #define RTL_FE_SMAC_WORDS		5
+#define RTL_FE_RX_COUNTER_WORDS		8
 #define RTL_FE_COUNTER_WORDS		7
 #define RTL_FE_CAM_WORDS		5
 
@@ -432,6 +433,8 @@ int rtl_fe_smac_read(struct rtl_fe *fe, unsigned int index,
 		     u32 words[RTL_FE_SMAC_WORDS]);
 int rtl_fe_smac_write(struct rtl_fe *fe, unsigned int index,
 		      const u32 words[RTL_FE_SMAC_WORDS]);
+int rtl_fe_rx_counter_read(struct rtl_fe *fe, unsigned int index,
+			   u32 words[RTL_FE_RX_COUNTER_WORDS]);
 int rtl_fe_counter_read(struct rtl_fe *fe, unsigned int index,
 			u32 words[RTL_FE_COUNTER_WORDS]);
 int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,

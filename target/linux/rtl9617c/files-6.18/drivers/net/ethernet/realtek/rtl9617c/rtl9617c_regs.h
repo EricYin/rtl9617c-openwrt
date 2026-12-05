@@ -476,6 +476,8 @@
 #define RTL_FE_PPP_CONFIG		0x3508
 #define RTL_FE_CONTROL			0x351c
 #define RTL_FE_MTU(n)			(0x3520 + ((n) / 2) * 4)
+#define RTL_FE_RX_COUNTER_CMD		0x35a4
+#define RTL_FE_RX_COUNTER_DATA		0x35c4
 #define RTL_FE_COUNTER_CMD		0x35c8
 #define RTL_FE_COUNTER_DATA		0x35e4
 #define RTL_FE_HASH_MODE		0x3700

@@ -60,19 +60,27 @@ int rtl_pon_stop_locked(struct rtl9617c_pon *pon)
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
-	u32 control = readl(pon->control);
-	u32 status = 0, registered = 0;
+	u32 control, status = 0, registered = 0;
+	ssize_t size;
 
-	if (!(control & PON_EPON_MODE))
-		return sysfs_emit(buf, "family=gpon control=%08x serdes_reset_n=%u register_reset_n=%u\n",
+	mutex_lock(&pon->lock);
+	control = readl(pon->control);
+	if (!(control & PON_EPON_MODE)) {
+		size = sysfs_emit(buf, "family=gpon control=%08x serdes_reset_n=%u register_reset_n=%u\n",
 			control, !!(control & BIT(1)), !!(control & BIT(2)));
-	status = readl(pon->mac + EPON_STATUS);
-	registered = readl(pon->mac + MPCP_REGISTERED);
-	return sysfs_emit(buf,
-		"family=%s control=%08x serdes_reset_n=%u register_reset_n=%u epon_status=%08x signal_loss=%u pcs10g_sync=%u pcs1g_sync=%u registered_llids=%08x\n",
-		control & PON_EPON_MODE ? "epon" : "gpon",
-		control, !!(control & BIT(1)), !!(control & BIT(2)), status,
-		!!(status & BIT(0)), !!(status & BIT(1)), !!(status & BIT(2)), registered);
+	} else if (!rtl_pon_epon_mac_ready(pon)) {
+		size = sysfs_emit(buf, "family=epon control=%08x serdes_reset_n=%u register_reset_n=%u state=reset\n",
+			control, !!(control & BIT(1)), !!(control & BIT(2)));
+	} else {
+		status = readl(pon->mac + EPON_STATUS);
+		registered = readl(pon->mac + MPCP_REGISTERED);
+		size = sysfs_emit(buf,
+			"family=epon control=%08x serdes_reset_n=%u register_reset_n=%u epon_status=%08x signal_loss=%u pcs10g_sync=%u pcs1g_sync=%u registered_llids=%08x\n",
+			control, !!(control & BIT(1)), !!(control & BIT(2)), status,
+			!!(status & BIT(0)), !!(status & BIT(1)), !!(status & BIT(2)), registered);
+	}
+	mutex_unlock(&pon->lock);
+	return size;
 }
 DEVICE_ATTR_RO(state);
 
@@ -87,10 +95,12 @@ static ssize_t led_state_show(struct device *dev, struct device_attribute *attr,
 		enabled = pon->mpcp_enabled;
 	} else if (pon->mode == RTL_PON_GPON) {
 		enabled = pon->gpon_enabled;
-		state = (readl(pon->mac + RTL_GPON_60BC) >> 16) & 7;
+		if (rtl_pon_gpon_mac_ready(pon))
+			state = (readl(pon->mac + RTL_GPON_60BC) >> 16) & 7;
 	} else {
 		enabled = pon->xgpon_enabled;
-		state = readl(pon->mac + RTL_XGTC_4D30) & 7;
+		if (rtl_pon_xgtc_mac_ready(pon))
+			state = readl(pon->mac + RTL_XGTC_4D30) & 7;
 	}
 	/* One snapshot prevents a mode switch from mixing EPON and ITU registers. */
 	size = sysfs_emit(buf, "mode=%s enabled=%u los=%u state=%u registered=%u session=%llu\n",
@@ -211,6 +221,8 @@ static ssize_t fec_show(struct device *dev, struct device_attribute *attr, char 
 	mutex_lock(&pon->lock);
 	if (!rtl_pon_mode_is_epon(pon->mode))
 		size = -EOPNOTSUPP;
+	else if (!rtl_pon_epon_mac_ready(pon) || !rtl_pon_puc_ready(pon))
+		size = sysfs_emit(buf, "supported=1 state=reset\n");
 	else
 		size = sysfs_emit(buf, "supported=1 upstream=%u encoder=%08x btc=%08x report=%08x\n",
 			pon->mode == RTL_PON_EPON_BI10G ? !(readl(pon->mac + RTL_EPON_0024) & BIT(0)) :

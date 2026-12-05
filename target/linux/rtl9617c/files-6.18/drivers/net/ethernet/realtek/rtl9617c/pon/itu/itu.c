@@ -30,7 +30,15 @@ ssize_t rtl_pon_itu_state(struct rtl9617c_pon *pon, char *buf)
 	u32 word, state;
 
 	lockdep_assert_held(&pon->lock);
+	if (rtl_pon_mode_is_epon(pon->mode))
+		return -EOPNOTSUPP;
 	if (pon->mode == RTL_PON_GPON) {
+		if (!rtl_pon_gpon_mac_ready(pon))
+			return sysfs_emit(buf,
+				"prepared=%u error=%d protocol=gpon activation=O1 hardware_state=0 onu_id=255 state=reset rx=%llu tx=%llu enabled=%u omcc=%u irq_count=%llu key_switches=%llu\n",
+				pon->mac_prepared, pon->mac_error,
+				pon->ploam_rx, pon->ploam_tx, pon->gpon_enabled, pon->gpon_omcc_ready,
+				pon->gpon_irq_count, pon->gpon_key_switches);
 		word = readl(pon->mac + RTL_GPON_60BC);
 		state = FIELD_GET(GENMASK(18, 16), word);
 		return sysfs_emit(buf,
@@ -40,6 +48,11 @@ ssize_t rtl_pon_itu_state(struct rtl9617c_pon *pon, char *buf)
 			pon->ploam_rx, pon->ploam_tx, pon->gpon_enabled, pon->gpon_omcc_ready,
 			pon->gpon_irq_count, pon->gpon_key_switches);
 	}
+	if (!rtl_pon_xgtc_mac_ready(pon))
+		return sysfs_emit(buf,
+			"prepared=%u error=%d protocol=%s activation=O1 hardware_state=0 state=reset rx=%llu tx=%llu mic_errors=%llu\n",
+			pon->mac_prepared, pon->mac_error, rtl_pon_mode_name(pon->mode),
+			pon->ploam_rx, pon->ploam_tx, pon->ploam_mic_errors);
 	word = readl(pon->mac + RTL_XGTC_4D30);
 	state = word & 7;
 	return sysfs_emit(buf,
@@ -66,7 +79,9 @@ ssize_t rtl_pon_ploam_receive(struct rtl9617c_pon *pon, char *buf, size_t count)
 	if (rtl_pon_mode_is_epon(pon->mode)) {
 		ret = -EOPNOTSUPP;
 	} else if (pon->mode == RTL_PON_GPON) {
-		if (count < RTL_GPON_PLOAM_BYTES) {
+		if (!pon->mac_prepared || !rtl_pon_gpon_mac_ready(pon)) {
+			ret = -EAGAIN;
+		} else if (count < RTL_GPON_PLOAM_BYTES) {
 			ret = -EMSGSIZE;
 		} else {
 			rtl_gpon_ploam_receive(&io, (u8 *)buf);
@@ -82,6 +97,8 @@ ssize_t rtl_pon_ploam_receive(struct rtl9617c_pon *pon, char *buf, size_t count)
 			pon->ploam_mic_errors++;
 			ret = -EBADMSG;
 		}
+	} else if (!pon->mac_prepared || !rtl_pon_xgtc_mac_ready(pon)) {
+		ret = -EAGAIN;
 	} else {
 		status[0] = readl(pon->mac + RTL_XGTC_4B28);
 		status[1] = readl(pon->mac + RTL_XGTC_4B2C);

@@ -132,6 +132,7 @@ struct rtl9617c_pon {
 	/* 0 idle, 1 capture PUC, 2 flush/reset, 3 restore saved PUC. */
 	u8 xgpon_recovery_phase;
 	u8 xgpon_recovery_retries;
+	u8 xgpon_auto_recover_retries;
 	struct rtl_xgtc_puc_saved xgpon_puc_saved;
 	enum rtl_pon_mode mode;
 	u8 uni_ports[4];

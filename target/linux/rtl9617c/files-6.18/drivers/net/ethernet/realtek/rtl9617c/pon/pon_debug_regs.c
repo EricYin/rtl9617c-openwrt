@@ -16,6 +16,7 @@
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include "pon/pon.h"
+#include "pon/pon_priv.h"
 #include "pon/pon_debug.h"
 #define PON_REG_MAX_OFFSET 0xc000
 
@@ -29,38 +30,75 @@ enum pon_reg_block {
 	PON_REG_MAC,
 	PON_REG_CONTROL,
 	PON_REG_EPON_CONTROL,
+	PON_REG_GPON_CONTROL,
+	PON_REG_SERDES_INIT,
 	PON_REG_TOP,
 	PON_REG_OPTICAL_STATUS,
 	PON_REG_OPTICAL_CONTROL,
 };
 
+enum pon_reg_gate {
+	PON_GATE_NONE,
+	PON_GATE_EPON,
+	PON_GATE_GPON,
+	PON_GATE_XGTC,
+	PON_GATE_PUC,
+	PON_GATE_PDC,
+	PON_GATE_SERDES,
+};
+
 struct pon_reg_window {
 	const char *name;
 	u8 block;
+	u8 gate;
 	u16 first;
 	u16 last;	/* inclusive, step 4 */
 	u8 modes;
 };
 
 static const struct pon_reg_window pon_reg_windows[] = {
-	{ "epon_status",	PON_REG_MAC, 0x0000, 0x001c, PON_REG_MODES_EPON },
-	{ "epon_llid",		PON_REG_MAC, 0x0064, 0x0170, PON_REG_MODES_EPON },
-	{ "epon_mib",		PON_REG_MAC, 0x0600, 0x0604, PON_REG_MODES_EPON },
-	{ "epon_fec",		PON_REG_MAC, 0x0800, 0x0814, PON_REG_MODES_EPON },
-	{ "mpcp",		PON_REG_MAC, 0x2000, 0x204c, PON_REG_MODES_EPON },
-	{ "puc_epon",		PON_REG_MAC, 0x8000, 0x808c, PON_REG_MODES_EPON },
-	{ "pdc",		PON_REG_MAC, 0x9000, 0x9028, 0 },
-	{ "serdes",		PON_REG_MAC, 0xa02c, 0xa06c, 0 },
-	{ "gpon_ctrl",		PON_REG_MAC, 0x6000, 0x6024, PON_REG_MODES_GPON },
-	{ "gpon_ploam",		PON_REG_MAC, 0x60e0, 0x6118, PON_REG_MODES_GPON },
-	{ "xgpon_ctrl",		PON_REG_MAC, 0x4000, 0x4004, PON_REG_MODES_XG },
-	{ "xgpon_state",	PON_REG_MAC, 0x4d30, 0x4d34, PON_REG_MODES_XG },
-	{ "pon_control",	PON_REG_CONTROL, 0x0000, 0x0000, 0 },
-	{ "epon_control",	PON_REG_EPON_CONTROL, 0x0000, 0x0000, PON_REG_MODES_EPON },
-	{ "top_irq",		PON_REG_TOP, 0x0000, 0x0004, 0 },
-	{ "optical_status",	PON_REG_OPTICAL_STATUS, 0x0000, 0x0000, 0 },
-	{ "optical_control",	PON_REG_OPTICAL_CONTROL, 0x0000, 0x0000, 0 },
+	{ "epon_status",	PON_REG_MAC, PON_GATE_EPON, 0x0000, 0x001c, PON_REG_MODES_EPON },
+	{ "epon_llid",		PON_REG_MAC, PON_GATE_EPON, 0x0064, 0x0170, PON_REG_MODES_EPON },
+	{ "epon_mib",		PON_REG_MAC, PON_GATE_EPON, 0x0600, 0x0604, PON_REG_MODES_EPON },
+	{ "epon_fec",		PON_REG_MAC, PON_GATE_EPON, 0x0800, 0x0814, PON_REG_MODES_EPON },
+	{ "mpcp",		PON_REG_MAC, PON_GATE_EPON, 0x2000, 0x204c, PON_REG_MODES_EPON },
+	{ "puc_epon",		PON_REG_MAC, PON_GATE_PUC, 0x8000, 0x808c, PON_REG_MODES_EPON },
+	{ "pdc",		PON_REG_MAC, PON_GATE_PDC, 0x9000, 0x9028, 0 },
+	{ "serdes",		PON_REG_MAC, PON_GATE_SERDES, 0xa02c, 0xa06c, 0 },
+	{ "gpon_ctrl",		PON_REG_MAC, PON_GATE_GPON, 0x6000, 0x6024, PON_REG_MODES_GPON },
+	{ "gpon_ploam",		PON_REG_MAC, PON_GATE_GPON, 0x60e0, 0x6118, PON_REG_MODES_GPON },
+	{ "xgpon_ctrl",		PON_REG_MAC, PON_GATE_XGTC, 0x4000, 0x4004, PON_REG_MODES_XG },
+	{ "xgpon_state",	PON_REG_MAC, PON_GATE_XGTC, 0x4d30, 0x4d34, PON_REG_MODES_XG },
+	{ "pon_control",	PON_REG_CONTROL, PON_GATE_NONE, 0x0000, 0x0000, 0 },
+	{ "epon_control",	PON_REG_EPON_CONTROL, PON_GATE_NONE, 0x0000, 0x0000, 0 },
+	{ "gpon_control",	PON_REG_GPON_CONTROL, PON_GATE_NONE, 0x0000, 0x0000, 0 },
+	{ "serdes_init",	PON_REG_SERDES_INIT, PON_GATE_NONE, 0x0000, 0x0000, 0 },
+	{ "top_irq",		PON_REG_TOP, PON_GATE_NONE, 0x0000, 0x0004, 0 },
+	{ "optical_status",	PON_REG_OPTICAL_STATUS, PON_GATE_NONE, 0x0000, 0x0000, 0 },
+	{ "optical_control",	PON_REG_OPTICAL_CONTROL, PON_GATE_NONE, 0x0000, 0x0000, 0 },
 };
+
+static bool pon_reg_gate_ready(struct rtl9617c_pon *pon, unsigned int gate)
+{
+	switch (gate) {
+	case PON_GATE_NONE:
+		return true;
+	case PON_GATE_EPON:
+		return rtl_pon_epon_mac_ready(pon);
+	case PON_GATE_GPON:
+		return rtl_pon_gpon_mac_ready(pon);
+	case PON_GATE_XGTC:
+		return rtl_pon_xgtc_mac_ready(pon);
+	case PON_GATE_PUC:
+		return rtl_pon_puc_ready(pon);
+	case PON_GATE_PDC:
+		return rtl_pon_pdc_ready(pon);
+	case PON_GATE_SERDES:
+		return rtl_pon_serdes_csr_ready(pon);
+	default:
+		return false;
+	}
+}
 
 static void __iomem *pon_reg_base(struct rtl9617c_pon *pon, unsigned int block)
 {
@@ -71,6 +109,10 @@ static void __iomem *pon_reg_base(struct rtl9617c_pon *pon, unsigned int block)
 		return pon->control;
 	case PON_REG_EPON_CONTROL:
 		return pon->epon_control;
+	case PON_REG_GPON_CONTROL:
+		return pon->gpon_control;
+	case PON_REG_SERDES_INIT:
+		return pon->serdes_init;
 	case PON_REG_TOP:
 		return pon->top_irq;
 	case PON_REG_OPTICAL_STATUS:
@@ -93,7 +135,8 @@ static int pon_regs_show(struct seq_file *m, void *unused)
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
-	mask = BIT(READ_ONCE(pon->mode));
+	mutex_lock(&pon->lock);
+	mask = BIT(pon->mode);
 	seq_printf(m, "mode=%s windows=%zu\n", rtl_pon_mode_name(pon->mode),
 		   ARRAY_SIZE(pon_reg_windows));
 	for (i = 0; i < ARRAY_SIZE(pon_reg_windows); i++) {
@@ -101,16 +144,18 @@ static int pon_regs_show(struct seq_file *m, void *unused)
 		base = pon_reg_base(pon, w->block);
 		if (!base)
 			continue;
-		if (!w->modes)
-			seq_printf(m, "%s:", w->name);
-		else if (w->modes & mask)
-			seq_printf(m, "%s:", w->name);
-		else
+		if (w->modes && !(w->modes & mask))
 			continue;
+		if (!pon_reg_gate_ready(pon, w->gate)) {
+			seq_printf(m, "%s: n/a (in reset)\n", w->name);
+			continue;
+		}
+		seq_printf(m, "%s:", w->name);
 		for (offset = w->first; offset <= w->last; offset += 4)
 			seq_printf(m, " %04x=%08x", offset, readl(base + offset));
 		seq_puts(m, "\n");
 	}
+	mutex_unlock(&pon->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pon_regs);

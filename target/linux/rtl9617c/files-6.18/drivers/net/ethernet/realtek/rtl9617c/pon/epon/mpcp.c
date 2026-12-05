@@ -261,21 +261,26 @@ static irqreturn_t rtl_mpcp_irq_thread(int irq, void *data)
 		pon->last_optical_irq = optical;
 		pon->optical_irq_count++;
 		writel(optical, pon->optical_irq);
-		if (rtl_pon_mode_is_epon(pon->mode))
+		if (rtl_pon_mode_is_epon(pon->mode) && pon->mac_prepared &&
+		    rtl_pon_epon_mac_ready(pon))
 			rtl_mpcp_refresh(pon);
 		else if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON)
 			rtl_pon_xgpon_optical_irq(pon, optical);
 	}
 	if (pending & BIT(0)) {
 		if (rtl_pon_mode_is_epon(pon->mode)) {
-			pon->mpcp_irq_count++;
-			rtl_epon_link_events(pon);
-			rtl_mpcp_refresh(pon);
-			writel(BIT(3), pon->mac + GLB_IRQ);
+			if (rtl_pon_epon_mac_ready(pon)) {
+				pon->mpcp_irq_count++;
+				rtl_epon_link_events(pon);
+				rtl_mpcp_refresh(pon);
+				writel(BIT(3), pon->mac + GLB_IRQ);
+			}
 		} else if (pon->mode == RTL_PON_GPON) {
-			rtl_pon_gpon_irq(pon);
+			if (rtl_pon_gpon_mac_ready(pon))
+				rtl_pon_gpon_irq(pon);
 		} else {
-			rtl_pon_xgpon_irq(pon);
+			if (rtl_pon_xgtc_mac_ready(pon))
+				rtl_pon_xgpon_irq(pon);
 		}
 	}
 	writel(pending & PON_TOP_EVENTS, pon->top_irq);
@@ -301,7 +306,8 @@ int rtl_pon_mpcp_init(struct rtl9617c_pon *pon, int irq)
 	writel(PON_TOP_EVENTS, pon->top_irq);
 	writel(OPT_EVENT_MASK, pon->optical_irq + 4);
 	writel(BIT(3), pon->top_irq + 4);
-	writel(0, pon->mac + MPCP_IE);
+	if (rtl_pon_epon_mac_ready(pon))
+		writel(0, pon->mac + MPCP_IE);
 	return devm_request_threaded_irq(pon->dev, irq, NULL, rtl_mpcp_irq_thread,
 					 IRQF_ONESHOT, "rtl9617c-mpcp", pon);
 }
@@ -331,18 +337,24 @@ int rtl_pon_mpcp_stop_locked(struct rtl9617c_pon *pon)
 		return 0;
 	}
 	rtl_pon_update(pon->top_irq + 4, BIT(0), 0);
-	writel(0, pon->mac + MPCP_IE);
-	writel(0, pon->mac + RTL_EPON_01A4);
-	writel(0, pon->mac + RTL_EPON_01C4);
-	writel(0, pon->mac + RTL_EPON_1374);
-	rtl_pon_update(pon->mac + GLB_IE, EPON_GLOBAL_EVENTS, 0);
-	rtl_pon_update(pon->mac + MPCP_CFG, BIT(31), 0);
-	rtl_pon_update(pon->mac + MPCP_START, BIT(0), 0);
-	writel(rtl_pon_llid_mask(pon), pon->mac + OFFLINE);
 	pon->waiting = 0;
-	pon->registered = readl(pon->mac + REGISTER_STATUS) & rtl_pon_llid_mask(pon);
 	pon->mpcp_configured = false;
-	ret = rtl_pon_epon_crypto_forget(pon, pon->epon_crypto_llids);
+	if (rtl_pon_epon_mac_ready(pon)) {
+		writel(0, pon->mac + MPCP_IE);
+		writel(0, pon->mac + RTL_EPON_01A4);
+		writel(0, pon->mac + RTL_EPON_01C4);
+		writel(0, pon->mac + RTL_EPON_1374);
+		rtl_pon_update(pon->mac + GLB_IE, EPON_GLOBAL_EVENTS, 0);
+		rtl_pon_update(pon->mac + MPCP_CFG, BIT(31), 0);
+		rtl_pon_update(pon->mac + MPCP_START, BIT(0), 0);
+		writel(rtl_pon_llid_mask(pon), pon->mac + OFFLINE);
+		pon->registered = readl(pon->mac + REGISTER_STATUS) & rtl_pon_llid_mask(pon);
+		ret = rtl_pon_epon_crypto_forget(pon, pon->epon_crypto_llids);
+	} else {
+		pon->registered = 0;
+		pon->epon_crypto_llids = 0;
+		ret = 0;
+	}
 	rtl_pon_oam_carrier(pon);
 	mutex_unlock(&pon->lock);
 	cancel_delayed_work_sync(&pon->epon_holdover_work);

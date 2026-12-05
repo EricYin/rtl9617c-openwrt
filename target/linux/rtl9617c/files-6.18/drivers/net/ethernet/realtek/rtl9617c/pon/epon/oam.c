@@ -303,7 +303,7 @@ void rtl_oam_update_features(struct rtl9617c_ni_endpoint *endpoint)
 
 void rtl_pon_oam_carrier(struct rtl9617c_pon *pon)
 {
-	u32 status = readl(pon->mac + RTL_EPON_0010);
+	u32 status = rtl_pon_epon_mac_ready(pon) ? readl(pon->mac + RTL_EPON_0010) : BIT(0);
 	bool synced = !(status & BIT(0)) &&
 		(status & (pon->mode == RTL_PON_EPON_1G ? BIT(2) : BIT(1)));
 	unsigned int i;

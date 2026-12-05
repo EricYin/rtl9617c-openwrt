@@ -127,7 +127,7 @@ int rtl_pon_epon_pm(struct rtl9617c_pon *pon, unsigned long long counters[37])
 	lockdep_assert_held(&pon->lock);
 	if (!rtl_pon_mode_is_epon(pon->mode))
 		return -EOPNOTSUPP;
-	if (!pon->mac_prepared)
+	if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon))
 		return -EAGAIN;
 	ret = rtl_epon_mib_read(&io, raw);
 	if (!ret)

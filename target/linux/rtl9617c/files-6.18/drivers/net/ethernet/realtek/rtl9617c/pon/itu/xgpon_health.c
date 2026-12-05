@@ -2,6 +2,8 @@
 /* XGTC health watchdog: grant/FEC/serial-number observation and restart. */
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/minmax.h>
+#include <linux/netdevice.h>
 #include "pon/pon.h"
 #include "pon/pon_priv.h"
 #include "pon/itu/xgpon_hw.h"
@@ -77,9 +79,22 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
 	if (!pon->xgpon_enabled) {
+		unsigned int delay_ms;
+		u8 retries;
+
 		if (!pon->xgpon_auto_recover ||
 		    (pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON))
 			goto unlock;
+		retries = pon->xgpon_auto_recover_retries;
+		/* Avoid resetting XGTC/PUC/PDC while OMCI is down; retry with backoff. */
+		if (!pon->omci_device || !netif_running(pon->omci_device)) {
+			delay_ms = min_t(unsigned int, 60000U,
+					 5000U << min_t(u8, retries, 4));
+			pon->xgpon_auto_recover_retries = min_t(u8, retries + 1, 4);
+			schedule_delayed_work(&pon->xgpon_health_work,
+					      msecs_to_jiffies(delay_ms));
+			goto unlock;
+		}
 		mutex_unlock(&pon->lock);
 		ret = rtl_pon_xgpon_prepare_locked(pon);
 		if (!ret)
@@ -92,9 +107,12 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 		if (ret) {
 			pon->xgpon_auto_recover = true;
 			pon->xgpon_activation_error = ret;
+			delay_ms = min_t(unsigned int, 60000U,
+					 5000U << min_t(u8, retries, 4));
+			pon->xgpon_auto_recover_retries = min_t(u8, retries + 1, 4);
 			if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON)
 				schedule_delayed_work(&pon->xgpon_health_work,
-						      msecs_to_jiffies(5000));
+						      msecs_to_jiffies(delay_ms));
 		}
 		goto unlock;
 	}

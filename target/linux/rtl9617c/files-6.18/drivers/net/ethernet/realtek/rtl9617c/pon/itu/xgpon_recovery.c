@@ -331,7 +331,8 @@ void rtl_xgpon_halt_locked(struct rtl9617c_pon *pon, int error)
 	cancel_delayed_work(&pon->xgpon_recovery_work);
 	rtl_pon_dying_gasp_stop(pon);
 	pon->mac_prepared = false;
-	rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
+	if (rtl_pon_xgtc_mac_ready(pon))
+		rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
 	rtl_pon_update(pon->serdes_init, BIT(4), 0);
 	gpiod_set_value_cansleep(pon->tx_disable, 1);
 	if (pon->omci_device)

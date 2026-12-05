@@ -78,6 +78,7 @@ int rtl_pon_xgpon_prepare_locked(struct rtl9617c_pon *pon)
 	pon->xgpon_pending_valid = false;
 	pon->xgpon_omcc_id = 0;
 	pon->xgpon_recovery_retries = 0;
+	pon->xgpon_auto_recover_retries = 0;
 	memset(pon->xgpon_restore_tcont, 0, sizeof(pon->xgpon_restore_tcont));
 	/* Full initialization uses aal_xgpon_init timing, not the warm-reset path. */
 	writel(0x00e, pon->control);
@@ -123,6 +124,7 @@ void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon)
 		pon->xgpon_auto_recover = false;
 		pon->xgpon_recover = false;
 		pon->xgpon_recovery_retries = 0;
+		pon->xgpon_auto_recover_retries = 0;
 		cancel_delayed_work(&pon->xgpon_recovery_work);
 		cancel_delayed_work(&pon->xgpon_health_work);
 		pon->xgpon_restore_pending = false;
@@ -136,16 +138,18 @@ void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon)
 		pon->xgpon_key_valid = 0;
 		pon->xgpon_key_state = 0;
 		pon->omci_master_key_valid = false;
-		rtl_pon_update(pon->mac + RTL_XGTC_4124, 3, 0);
-		rtl_pon_update(pon->mac + RTL_XGTC_4128, 3, 0);
 		spin_lock_bh(&pon->omci_key_lock);
 		pon->xgpon_key_ready = false;
 		spin_unlock_bh(&pon->omci_key_lock);
-		writel(0, pon->mac + RTL_XGTC_400C);
-		writel(0, pon->mac + RTL_XGTC_4D20);
-		writel(0, pon->mac + RTL_XGTC_4AA8);
-		writel(0, pon->mac + RTL_XGTC_411C);
-		rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
+		if (rtl_pon_xgtc_mac_ready(pon)) {
+			rtl_pon_update(pon->mac + RTL_XGTC_4124, 3, 0);
+			rtl_pon_update(pon->mac + RTL_XGTC_4128, 3, 0);
+			writel(0, pon->mac + RTL_XGTC_400C);
+			writel(0, pon->mac + RTL_XGTC_4D20);
+			writel(0, pon->mac + RTL_XGTC_4AA8);
+			writel(0, pon->mac + RTL_XGTC_411C);
+			rtl_xgpon_active(&io, false, pon->mode == RTL_PON_XGSPON);
+		}
 		rtl_pon_update(pon->top_irq + 4, BIT(0), 0);
 		gpiod_set_value_cansleep(pon->tx_disable, 1);
 		if (pon->xgpon_recovery_phase) {
@@ -215,6 +219,7 @@ int rtl_pon_xgpon_activation_locked(struct rtl9617c_pon *pon, bool enable)
 	pon->xgpon_last_state = readl(pon->mac + RTL_XGTC_4D30) & 7;
 	pon->xgpon_auto_recover = true;
 	pon->xgpon_recovery_retries = 0;
+	pon->xgpon_auto_recover_retries = 0;
 	rtl_xgpon_active(&io, true, pon->mode == RTL_PON_XGSPON);
 	msleep(1);
 	gpiod_set_value_cansleep(pon->tx_disable, 0);

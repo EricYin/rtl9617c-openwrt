@@ -151,6 +151,8 @@ static void rtl_pon_serdes_work(struct work_struct *work)
 	struct rtl9617c_pon *pon = container_of(to_delayed_work(work), struct rtl9617c_pon, serdes_work);
 
 	mutex_lock(&pon->lock);
+	if (!pon->serdes_configured || !rtl_pon_serdes_csr_ready(pon))
+		goto unlock;
 	pon->serdes_status = readl(pon->mac + PSDS_STATUS);
 	if ((pon->serdes_status & PSDS_SYNC_MASK) == PSDS_SYNC_GOAL) {
 		/* Complete the original ITU handoff when initial LOS delayed sync. */
@@ -167,6 +169,7 @@ static void rtl_pon_serdes_work(struct work_struct *work)
 	}
 	if (pon->serdes_configured)
 		schedule_delayed_work(&pon->serdes_work, HZ);
+unlock:
 	mutex_unlock(&pon->lock);
 }
 
@@ -188,9 +191,10 @@ void rtl_pon_serdes_stop_work(struct rtl9617c_pon *pon)
 
 int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode mode)
 {
-	const struct firmware *fw;
+	const struct firmware *fw = NULL;
 	const struct rtl_pon_mode_configuration *configuration = &rtl_pon_modes[mode];
 	bool epon = rtl_pon_mode_is_epon(mode);
+	bool power_gated = false;
 	int ret;
 
 	lockdep_assert_held(&pon->control_lock);
@@ -215,6 +219,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	cancel_delayed_work_sync(&pon->serdes_work);
 	mutex_lock(&pon->lock);
 	pon->xgpon_auto_recover = false;
+	pon->xgpon_auto_recover_retries = 0;
 	pon->serdes_configured = false;
 	pon->gearbox_ready = false;
 	pon->rx_synced = false;
@@ -234,6 +239,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 		rtl_pon_update(pon->gpon_control, BIT(8) | BIT(9),
 			mode == RTL_PON_GPON ? 0 : BIT(9) | (mode == RTL_PON_XGSPON ? BIT(8) : 0));
 	rtl_pon_update(pon->serdes_init, PSDS_POWER, 0);
+	power_gated = true;
 	msleep(1);
 	rtl_pon_update(pon->control, PSDS_CSR_RESET_N, 0);
 	msleep(1);
@@ -251,6 +257,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 		rtl_pon_update(pon->mac + RTL_EPON_01C8, BIT(31), BIT(31));
 	}
 	rtl_pon_update(pon->serdes_init, PSDS_POWER, PSDS_POWER);
+	power_gated = false;
 	msleep(100);
 	pon->sync_result = readl_poll_timeout(pon->mac + PSDS_STATUS, pon->serdes_status,
 		(pon->serdes_status & PSDS_SYNC_MASK) == PSDS_SYNC_GOAL, 1000, 1000000);
@@ -266,6 +273,13 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	dev_info(pon->dev, "%s SerDes: %u profile writes, status=%08x\n",
 		 rtl_pon_mode_name(mode), pon->profile_rows, pon->serdes_status);
 unlock:
+	/*
+	 * PSDS_POWER gates the PON SerDes power domain and no other runtime
+	 * path restores it. Re-enable it on error exit so a failed burst
+	 * polarity write cannot strand the block unpowered until reboot.
+	 */
+	if (power_gated)
+		rtl_pon_update(pon->serdes_init, PSDS_POWER, PSDS_POWER);
 	pon->serdes_error = ret;
 	mutex_unlock(&pon->lock);
 release:
@@ -275,7 +289,16 @@ release:
 
 ssize_t rtl_pon_serdes_state(struct rtl9617c_pon *pon, char *buf)
 {
-	u32 status = readl(pon->mac + PSDS_STATUS);
+	u32 status;
+
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_serdes_csr_ready(pon))
+		return sysfs_emit(buf,
+			"mode=%s configured=%u profile_rows=%u error=%d sync_result=%d state=reset gearbox_ready=%u init_reg=%08x\n",
+			rtl_pon_mode_name(pon->mode), pon->serdes_configured, pon->profile_rows,
+			pon->serdes_error, pon->sync_result, pon->gearbox_ready,
+			readl(pon->serdes_init));
+	status = readl(pon->mac + PSDS_STATUS);
 
 	return sysfs_emit(buf,
 		"mode=%s configured=%u profile_rows=%u error=%d sync_result=%d status=%08x rx_los=%u rx_clock=%u tx_clock=%u mpcp_clock=%u ber_notify=%u gearbox_ready=%u mode_reg=%08x gearbox_reg=%08x init_reg=%08x\n",
@@ -293,6 +316,9 @@ ssize_t rtl_pon_serdes_registers(struct rtl9617c_pon *pon, char *buf)
 	u32 status;
 	int ret;
 
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_serdes_csr_ready(pon))
+		return -EAGAIN;
 	for (i = 0; i < ARRAY_SIZE(addresses); i++) {
 		writel(BIT(31) | addresses[i], pon->mac + PSDS_ACCESS);
 		ret = readl_poll_timeout(pon->mac + PSDS_ACCESS, status, !(status & BIT(31)), 1, 10000);

@@ -121,6 +121,31 @@ int rtl_ni_qm_rss_apply(struct rtl9617c_ni *ni)
 	return 0;
 }
 
+static void rtl_ni_l3fe_pp_err_fwd_init(struct rtl9617c_ni *ni)
+{
+	/*
+	 * Match OEM fc_8277c rtk_8277c_init() -> aal_l3_specpkt_err_fwd_ctrl_set():
+	 * L3FE_PP_PARSING_ERR_FWD_0 defaults to 0 (DROP) on pkt_l3_total_len_err,
+	 * which causes L3FE_PP to silently drop every fragmented IPv4 UDP first
+	 * fragment (MF=1, off=0) on both LAN and PON ingress. Forward these
+	 * parsing-error classes normally so Linux handles reassembly/validation.
+	 */
+	rtl_ni_rmw(ni, RTL_FE_PP_PARSING_ERR_FWD_0,
+		   RTL_FE_PP_ERR_FWD_PKT_L3_LEN,
+		   FIELD_PREP(RTL_FE_PP_ERR_FWD_PKT_L3_LEN,
+			      RTL_FE_PP_ERR_ACT_FORWARD));
+	rtl_ni_rmw(ni, RTL_FE_PP_PARSING_ERR_FWD_1,
+		   RTL_FE_PP_ERR_FWD1_INNER_L3_LEN |
+		   RTL_FE_PP_ERR_FWD1_L2TP_HDR |
+		   RTL_FE_PP_ERR_FWD1_RDP_VER,
+		   FIELD_PREP(RTL_FE_PP_ERR_FWD1_INNER_L3_LEN,
+			      RTL_FE_PP_ERR_ACT_FORWARD) |
+		   FIELD_PREP(RTL_FE_PP_ERR_FWD1_L2TP_HDR,
+			      RTL_FE_PP_ERR_ACT_FORWARD) |
+		   FIELD_PREP(RTL_FE_PP_ERR_FWD1_RDP_VER,
+			      RTL_FE_PP_ERR_ACT_FORWARD));
+}
+
 #define QM_EQ_PROFILE_CPU(c)		RTL_QM_EQ_PROFILE(RTL_NI_QM_EQ + (c))
 #define QM_DQ_EQ_PRIVATE		1
 #define QM_DQ_EQ_SHARED			2
@@ -2011,6 +2036,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	rtl_ni_rmw(ni, RTL_QM_ES_CTRL1, 0, RTL_QM_ES_CTRL1_PUC_EN);
 	rtl_ni_rmw(ni, RTL_QM_RMU0_CTRL, 0, RTL_QM_RMU0_RX_EN);
 	rtl_ni_qm_rss_apply(ni);
+	rtl_ni_l3fe_pp_err_fwd_init(ni);
 	for (c = 0; c < QM_PE_RX_CORES; c++) {
 		if (qm->pe_rx[c].active) {
 			ret = rtl_ni_qm_pe_rx_program_locked(ni, c);

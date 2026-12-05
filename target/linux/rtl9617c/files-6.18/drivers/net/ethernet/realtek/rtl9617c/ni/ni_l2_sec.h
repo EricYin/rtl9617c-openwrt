@@ -65,7 +65,7 @@ struct dentry;
 #define L3FE_PP_SPCL_PKT_DATA		0x3444u
 
 /* XGE6 (2.5G LAN1) Flow Control / 802.1Qbb PFC */
-#define NI_XGE6_FC_CFG			0xa09cu
+#define NI_XGE6_FC_CFG			0xa054u
 #define NI_XGE6_FC_QBB_TX_EN		BIT(0)
 #define NI_XGE6_FC_QBB_RX_EN		BIT(1)
 #define NI_XGE6_FC_PAU_TX_EN		BIT(2)

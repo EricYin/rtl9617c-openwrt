@@ -840,8 +840,26 @@ void rtl_ni_dma_stop(struct rtl_ni_dma *dma)
 	void __iomem *base = dma->base;
 	unsigned int i;
 
+	/*
+	 * Wait briefly for each enabled VP to retire already-submitted
+	 * descriptors (ring locks are held, so no new TX can enqueue) before
+	 * disabling VPs and pulsing DMA_CTRL_RESET.
+	 */
+	for (i = 0; i < dma->num_rings; i++) {
+		void __iomem *vp = rtl_ni_dma_vp(dma, &dma->rings[i]);
+		u32 target, hw;
+
+		if (!(readl(vp + DMA_VP_ENABLE) & DMA_VP_ENABLE_EN))
+			continue;
+		target = readl(vp + DMA_VP_WRITE) & RTL_NI_DMA_MASK;
+		readl_poll_timeout_atomic(vp + DMA_VP_READ, hw,
+					  (hw & RTL_NI_DMA_MASK) == target,
+					  10, 2000);
+	}
+
 	for (i = 0; i < dma->num_rings; i++)
 		writel(0, rtl_ni_dma_vp(dma, &dma->rings[i]) + DMA_VP_ENABLE);
+	udelay(20);
 	writel(readl(base + DMA_CTRL) & ~DMA_CTRL_ENABLE, base + DMA_CTRL);
 	writel(readl(base + DMA_CTRL) | DMA_CTRL_RESET, base + DMA_CTRL);
 	udelay(10);

@@ -325,6 +325,7 @@ struct rtl9617c_ni {
 	spinlock_t rx_lock;
 	struct mutex lock;
 	unsigned int users;
+	bool engine_started;
 	bool rx_active;
 	bool timer_armed;
 	bool tx_stopped;

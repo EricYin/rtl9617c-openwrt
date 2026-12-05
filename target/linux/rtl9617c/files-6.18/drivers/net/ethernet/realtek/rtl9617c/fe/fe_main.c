@@ -3088,7 +3088,7 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 {
 	struct rtl_fe_flow *flow, *next;
 	unsigned int i;
-	int ret = 0;
+	int err, ret = 0;
 
 	WRITE_ONCE(fe->enabled, false);
 	if (fe->prepared) {
@@ -3097,11 +3097,13 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 		rtl_fe_write(fe, RTL_NI_XGE_BYPASS_CFG, fe->xge_saved);
 		usleep_range(1000, 2000);
 		list_for_each_entry_safe(flow, next, &fe->flows, list) {
-			ret = rtl_fe_delete(fe, flow);
-			if (ret)
-				return ret;
+			err = rtl_fe_delete(fe, flow);
+			if (err && !ret)
+				ret = err;
 		}
-		ret = rtl_fe_restore(fe);
+		err = rtl_fe_restore(fe);
+		if (err && !ret)
+			ret = err;
 	}
 	rtl_fe_collect_ports(fe);
 	return ret;

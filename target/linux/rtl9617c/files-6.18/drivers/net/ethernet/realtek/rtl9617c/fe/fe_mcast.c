@@ -761,7 +761,8 @@ bool rtl_fe_mcast_hw_enabled(void)
 	return READ_ONCE(mcast_hw);
 }
 
-bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const u8 *addr, u16 vid,
+bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, int br_ifindex,
+			    const u8 *addr, u16 vid,
 			    u16 *hw_index, u8 *port_count)
 {
 	struct rtl_fe_mcast_group *group;
@@ -776,7 +777,8 @@ bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const u8 *addr, u16 vid,
 	mutex_lock(&m->lock);
 	if (m->ready) {
 		list_for_each_entry(group, &m->groups, list) {
-			if (group->vid != vid ||
+			if (group->br_ifindex != br_ifindex ||
+			    group->vid != vid ||
 			    !ether_addr_equal(group->addr, addr))
 				continue;
 			if (group->host_member || group->non_hw_users)
@@ -1199,7 +1201,8 @@ static bool rtl_fe_mcast_mask_empty(const u8 ports[RTL_FE_MCAST_MASK_BYTES])
 	return true;
 }
 
-bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const u8 *addr, u16 vid,
+bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, int br_ifindex,
+			       const u8 *addr, u16 vid,
 			       u8 ports[RTL_FE_MCAST_MASK_BYTES],
 			       bool *blocked)
 {
@@ -1217,7 +1220,8 @@ bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const u8 *addr, u16 vid,
 	m = fe->mcast;
 	mutex_lock(&m->lock);
 	list_for_each_entry(group, &m->groups, list) {
-		if (group->vid != vid ||
+		if (group->br_ifindex != br_ifindex ||
+		    group->vid != vid ||
 		    !ether_addr_equal(group->addr, addr))
 			continue;
 		is_blocked = group->host_member || group->non_hw_users;
@@ -1260,12 +1264,34 @@ bool rtl_fe_mcast_is_data_mac(const u8 *mac)
 {
 	if (!is_multicast_ether_addr(mac) || is_broadcast_ether_addr(mac))
 		return false;
-	/* IPv4 multicast (01:00:5e:00:00:00..01:00:5e:7f:ff:ff), excluding
-	 * 224.0.0.0/24 link-local control (IGMP, OSPF, mDNS, VRRP).
+	/* IPv4 multicast (01:00:5e:00:00:00..01:00:5e:7f:ff:ff).  Because the
+	 * low 23 bits alias 32 IPv4 /24 prefixes (so IPTV groups such as
+	 * 232.0.0.x and 239.0.0.x map into 01:00:5e:00:00:xx), only exclude
+	 * well-known link-local control MACs here; L2/L3 hooks additionally
+	 * enforce exact !ipv4_is_local_multicast() checks on the IPv4 header.
 	 */
 	if (mac[0] == 0x01 && mac[1] == 0x00 && mac[2] == 0x5e &&
-	    !(mac[3] & 0x80))
-		return mac[3] != 0 || mac[4] != 0;
+	    !(mac[3] & 0x80)) {
+		if (mac[3] == 0 && mac[4] == 0) {
+			switch (mac[5]) {
+			case 0x00: /* reserved */
+			case 0x01: /* 224.0.0.1 all-hosts */
+			case 0x02: /* 224.0.0.2 all-routers */
+			case 0x05: /* 224.0.0.5 OSPF */
+			case 0x06: /* 224.0.0.6 OSPF DR */
+			case 0x09: /* 224.0.0.9 RIPv2 */
+			case 0x0d: /* 224.0.0.13 PIM */
+			case 0x12: /* 224.0.0.18 VRRP */
+			case 0x16: /* 224.0.0.22 IGMPv3 */
+			case 0xfb: /* 224.0.0.251 mDNS */
+			case 0xfc: /* 224.0.0.252 LLMNR */
+				return false;
+			default:
+				return true;
+			}
+		}
+		return true;
+	}
 	/* IPv6 multicast (33:33:xx:xx:xx:xx), excluding link-local control
 	 * (33:33:00:00:00:xx, MLD/mDNS/OSPFv3) and NDP solicited-node
 	 * (33:33:ff:xx:xx:xx).
@@ -1291,10 +1317,11 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 	struct switchdev_notifier_port_obj_info *info = ptr;
 	const struct switchdev_obj_port_mdb *mdb;
 	struct rtl_fe_mcast_group *group, *found;
-	struct net_device *dev;
+	struct net_device *dev, *brdev;
 	struct rtl_fe_port *port;
 	struct rtl_fe_mcast *m;
 	unsigned int source = RTL_FE_MCAST_PORTS;
+	int br_ifindex;
 	bool is_host, is_non_hw = false;
 	u16 mcgid;
 	int ret;
@@ -1313,10 +1340,23 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 	mdb = SWITCHDEV_OBJ_PORT_MDB(info->obj);
 	if (!rtl_fe_mcast_is_data_mac(mdb->addr))
 		return;
-	if (!is_host) {
-		dev = switchdev_notifier_info_to_dev(&info->info);
-		if (!dev)
+
+	dev = info->obj->orig_dev ?: switchdev_notifier_info_to_dev(&info->info);
+	if (!dev)
+		return;
+
+	if (is_host) {
+		brdev = netif_is_bridge_master(dev) ?
+			dev : netdev_master_upper_dev_get(dev);
+		if (!brdev)
 			return;
+		br_ifindex = brdev->ifindex;
+	} else {
+		brdev = netdev_master_upper_dev_get(dev);
+		if (!brdev)
+			return;
+		br_ifindex = brdev->ifindex;
+
 		while (is_vlan_dev(dev))
 			dev = vlan_dev_real_dev(dev);
 
@@ -1333,15 +1373,15 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 			is_non_hw = true;
 	}
 
-	/* Groups are keyed by (MAC, VID) only.  The L2 multicast table is
-	 * global to the switch, so the same group/VLAN seen through two
-	 * bridges maps onto one hardware entry anyway.
+	/* Scope MDB entries per bridge so a HOST_MDB on one bridge (e.g. an
+	 * IPTV bridge) never blocks hardware offload on br-lan.
 	 */
 	m = fe->mcast;
 	mutex_lock(&m->lock);
 	found = NULL;
 	list_for_each_entry(group, &m->groups, list) {
-		if (group->vid == mdb->vid &&
+		if (group->br_ifindex == br_ifindex &&
+		    group->vid == mdb->vid &&
 		    ether_addr_equal(group->addr, mdb->addr)) {
 			found = group;
 			break;
@@ -1358,12 +1398,13 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 				kfree(found);
 				goto unlock;
 			}
+			found->br_ifindex = br_ifindex;
 			ether_addr_copy(found->addr, mdb->addr);
 			found->vid = mdb->vid;
 			found->mcgid = mcgid;
 			list_add_tail(&found->list, &m->groups);
-			dev_dbg(fe->dev, "mcast: MDB %pM vid %u -> MCGID %u\n",
-				mdb->addr, mdb->vid, mcgid);
+			dev_dbg(fe->dev, "mcast: MDB br=%d %pM vid %u -> MCGID %u\n",
+				br_ifindex, mdb->addr, mdb->vid, mcgid);
 		}
 		if (is_host) {
 			found->host_member = true;
@@ -1424,20 +1465,30 @@ void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev)
 	struct rtl_fe_port *port;
 	struct rtl_fe_mcast *m;
 	unsigned int source;
+	int dev_ifindex;
 
 	if (!fe || !fe->mcast || !dev)
 		return;
+	dev_ifindex = dev->ifindex;
 	mutex_lock(&fe->lock);
 	port = rtl_fe_port_find(fe, dev);
 	source = port ? port->source : RTL_FE_MCAST_PORTS;
 	mutex_unlock(&fe->lock);
-	if (source >= RTL_FE_MCAST_PORTS)
-		return;
 
 	m = fe->mcast;
 	mutex_lock(&m->lock);
 	list_for_each_entry_safe(group, next, &m->groups, list) {
-		if (!rtl_fe_mcast_port_test(group->ports, source))
+		if (group->br_ifindex == dev_ifindex) {
+			if (rtl_fe_mcast_free_locked(fe, group->mcgid))
+				dev_warn(fe->dev,
+					 "mcast: bridge %d group %pM vid %u release failed\n",
+					 dev_ifindex, group->addr, group->vid);
+			list_del(&group->list);
+			kfree(group);
+			continue;
+		}
+		if (source >= RTL_FE_MCAST_PORTS ||
+		    !rtl_fe_mcast_port_test(group->ports, source))
 			continue;
 		rtl_fe_mcast_port_clear(group->ports, source);
 		if (!rtl_fe_mcast_mask_empty(group->ports)) {
@@ -1596,7 +1647,7 @@ static int rtl_fe_mcast_show(struct seq_file *s, void *unused)
 			   group->non_hw_users);
 		for (i = 0; i < RTL_FE_MCAST_MASK_BYTES; i++)
 			seq_printf(s, "%02x", group->ports[i]);
-		seq_putc(s, '\n');
+		seq_printf(s, " br=%d\n", group->br_ifindex);
 	}
 	mutex_unlock(&m->lock);
 	return 0;

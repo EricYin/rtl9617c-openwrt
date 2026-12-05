@@ -63,6 +63,7 @@
 #include "fe_priv.h"
 #include "fe_mcast.h"
 #include "fe_mcast_l3.h"
+#include "rtl9617c_itu.h"
 
 #define FE_MCAST_L3_PENDING	128
 #define FE_MCAST_L3_MAX_FLOWS	256
@@ -116,6 +117,8 @@ struct rtl_fe_mcast_l3_pkt {
 	u32 epoch;
 	u32 pon_gem;
 	u64 pon_generation;
+	u8 pon_tags;
+	struct rtl9617c_bridge_tag pon_tag[2];
 	u8 dmac[ETH_ALEN];
 };
 
@@ -138,6 +141,8 @@ struct rtl_fe_mcast_l3_meta {
 	u8 out_vlan_cnt;
 	struct rtl_fe_vlan in_vlan[2];
 	struct rtl_fe_vlan out_vlan[2];
+	u32 pon_gem;
+	u64 pon_generation;
 	unsigned long last_hw_hit;
 };
 
@@ -503,7 +508,8 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 
 	snooping = br_multicast_enabled(brdev);
 	if (snooping) {
-		if (!rtl_fe_mcast_lookup_ports(fe, dmac, 0, mdb_ports, &blocked))
+		if (!rtl_fe_mcast_lookup_ports(fe, brdev->ifindex, dmac, 0,
+					       mdb_ports, &blocked))
 			return false;
 		if (blocked)
 			return false;
@@ -767,7 +773,21 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 					     VLAN_HLEN * eg.vlan_cnt : 0;
 	}
 
-	ret = rtl_fe_itu_rule(&data);
+	if (fe->itu_netdev && in_port->netdev == fe->itu_netdev && pkt->pon_gem) {
+		ret = rtl_fe_itu_mcast_downstream(&data, pkt->pon_gem,
+						  pkt->pon_generation,
+						  pkt->pon_tags, pkt->pon_tag);
+		if (!ret) {
+			data.action.vlan_set = !rtl_fe_mcast_l3_vlans_equal(
+				data.vlan, data.vlan_count,
+				eg.vlan, eg.vlan_cnt);
+			if (data.in_acct.count)
+				data.in_acct.devs[0].trim =
+					ETH_HLEN + VLAN_HLEN * data.vlan_count;
+		}
+	} else {
+		ret = rtl_fe_itu_rule(&data);
+	}
 	if (ret) {
 		rtl_fe_mcast_free(fe, mcgid);
 		l3->rejects++;
@@ -808,6 +828,8 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	meta->out_vlan_cnt = eg.vlan_cnt;
 	memcpy(meta->in_vlan, in_vlan, sizeof(meta->in_vlan));
 	memcpy(meta->out_vlan, eg.vlan, sizeof(meta->out_vlan));
+	meta->pon_gem = pkt->pon_gem;
+	meta->pon_generation = pkt->pon_generation;
 	meta->last_hw_hit = jiffies;
 
 	flow->mcast = true;
@@ -885,7 +907,9 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 
 	if (flow->deleting || !meta || !meta->route || flush ||
 	    !rtl_fe_mcast_hw_enabled() || !fe->enabled ||
-	    flow->input->retired || flow->output->retired) {
+	    flow->input->retired || flow->output->retired ||
+	    (meta->pon_gem &&
+	     (!fe->itu_paths || meta->pon_generation != fe->itu_paths->generation))) {
 		rtl_fe_delete(fe, flow);
 		return;
 	}
@@ -1079,6 +1103,8 @@ static unsigned int rtl_fe_mcast_l3_hook_v4(void *priv, struct sk_buff *skb,
 	if (ext && ext->pon_gem) {
 		pkt.pon_gem = ext->pon_gem;
 		pkt.pon_generation = ext->pon_generation;
+		pkt.pon_tags = min_t(u8, ext->tags, 2);
+		memcpy(pkt.pon_tag, ext->tag, sizeof(pkt.pon_tag));
 	}
 
 	rtl_fe_mcast_l3_enqueue_pkt(l3, &pkt);
@@ -1130,6 +1156,8 @@ static unsigned int rtl_fe_mcast_l3_hook_v6(void *priv, struct sk_buff *skb,
 	if (ext && ext->pon_gem) {
 		pkt.pon_gem = ext->pon_gem;
 		pkt.pon_generation = ext->pon_generation;
+		pkt.pon_tags = min_t(u8, ext->tags, 2);
+		memcpy(pkt.pon_tag, ext->tag, sizeof(pkt.pon_tag));
 	}
 
 	rtl_fe_mcast_l3_enqueue_pkt(l3, &pkt);

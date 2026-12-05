@@ -2,6 +2,7 @@
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
 #include <linux/in.h>
+#include <linux/soc/realtek/rtl9617c-bridge.h>
 
 #include "fe_priv.h"
 #include "rtl9617c_itu.h"
@@ -560,5 +561,49 @@ int rtl_fe_itu_learn(struct rtl_fe_rule *data, unsigned int gem, u64 generation)
 		if (ret)
 			return ret;
 	}
+	return 0;
+}
+
+/* Bind a downstream ITU-PON (GPON/XG-PON/XGS-PON) L3 multicast flow using the
+ * wire GEM index and pre-EVTO VLAN tags stamped by rtl_pon_itu_data_receive().
+ * Unlike rtl_itu_path_downstream(), this accepts dedicated multicast GEM paths
+ * (path->multicast == 1, e.g. OMCI ME 309 GEM 65534).
+ */
+int rtl_fe_itu_mcast_downstream(struct rtl_fe_rule *data, unsigned int gem,
+				u64 generation, u8 wire_tags,
+				const struct rtl9617c_bridge_tag *wire_tag)
+{
+	struct rtl_fe *fe = data->input->fe;
+	const struct rtl_itu_paths *paths = fe->itu_paths;
+	unsigned int i;
+	bool found = false;
+	int tpid;
+
+	if (!fe->itu_netdev || data->input->netdev != fe->itu_netdev)
+		return 0;
+	if (!paths || !gem || generation != paths->generation || wire_tags > 2)
+		return -ENOENT;
+
+	for (i = 0; i < paths->count; i++) {
+		if (paths->path[i].index == gem) {
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return -ENOENT;
+
+	data->vlan_count = wire_tags;
+	memset(data->vlan, 0, sizeof(data->vlan));
+	for (i = 0; i < wire_tags; i++) {
+		tpid = rtl_fe_vlan_tpid(htons(wire_tag[i].protocol));
+		if (tpid < 0)
+			return tpid;
+		data->vlan[i] = (struct rtl_fe_vlan){
+			.vid = wire_tag[i].tci & VLAN_VID_MASK,
+			.tpid = tpid,
+		};
+	}
+	data->key.llid = gem;
 	return 0;
 }

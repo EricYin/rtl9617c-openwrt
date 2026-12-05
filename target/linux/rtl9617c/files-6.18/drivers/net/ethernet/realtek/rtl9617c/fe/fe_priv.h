@@ -388,8 +388,13 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
 int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow);
 int rtl_fe_napt6_reload(struct rtl_fe *fe);
 
+struct rtl9617c_bridge_tag;
+
 int rtl_fe_itu_rule(struct rtl_fe_rule *rule);
 int rtl_fe_itu_learn(struct rtl_fe_rule *rule, unsigned int gem, u64 generation);
+int rtl_fe_itu_mcast_downstream(struct rtl_fe_rule *rule, unsigned int gem,
+				u64 generation, u8 wire_tags,
+				const struct rtl9617c_bridge_tag *wire_tag);
 
 struct rtl_fe_bridge *rtl_fe_bridge_start(struct rtl_fe *fe);
 void rtl_fe_bridge_stop(struct rtl_fe_bridge *bridge);

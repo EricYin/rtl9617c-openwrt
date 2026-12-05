@@ -2,52 +2,6 @@ RAMFS_COPY_BIN='fitblk fit_check_sign'
 
 REQUIRE_IMAGE_METADATA=1
 
-rtl9617c_filter_conffiles() {
-	local file="$1"
-	local tmp="${file}.rtl9617c"
-	local path
-
-	[ -f "$file" ] || return 0
-	: > "$tmp"
-	while IFS= read -r path; do
-		case "$path" in
-		/etc/openclash/cache.db)
-			continue
-			;;
-		/etc/openclash/core/*)
-			# Skip bundled Clash/Mihomo binaries when identical to /rom
-			# (saves ~55 MB / ~30s during backup while keeping custom cores).
-			if [ -f "/rom$path" ] && cmp -s "$path" "/rom$path"; then
-				continue
-			fi
-			;;
-		esac
-		printf '%s\n' "$path" >> "$tmp"
-	done < "$file"
-	mv -f "$tmp" "$file"
-}
-append sysupgrade_init_conffiles rtl9617c_filter_conffiles
-
-platform_pre_upgrade() {
-	local name c
-
-	# Keep optical LEDs off during upgrade instead of stuck blinking after pon-oamd exits.
-	for name in LED_PON LED_LOS; do
-		[ -w "/sys/class/leds/$name/trigger" ] && printf 'none\n' > "/sys/class/leds/$name/trigger" 2>/dev/null
-		[ -w "/sys/class/leds/$name/brightness" ] && printf '0\n' > "/sys/class/leds/$name/brightness" 2>/dev/null
-	done
-
-	# Quiesce Taroko MIPS32 Packet Engines before UBI flash & reboot -f.
-	if [ -d /sys/kernel/rtl9617c_pe ]; then
-		for c in 0 1; do
-			[ -w "/sys/kernel/rtl9617c_pe/pe${c}/enable" ] && \
-				printf '0\n' > "/sys/kernel/rtl9617c_pe/pe${c}/enable" 2>/dev/null || :
-		done
-	fi
-
-	sync
-}
-
 pt1570_check_fit_volume() {
 	local ubidev
 

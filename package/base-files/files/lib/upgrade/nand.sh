@@ -110,15 +110,38 @@ nand_restore_config() {
 
 nand_remove_ubiblock() {
 	local ubivol="$1"
-
 	local ubiblk="ubiblock${ubivol:3}"
+	local tries=0
+
 	if [ -e "/dev/$ubiblk" ]; then
 		umount "/dev/$ubiblk" 2>/dev/null && echo "unmounted /dev/$ubiblk" || :
-		if ! ubiblock -r "/dev/$ubivol"; then
-			echo "cannot remove $ubiblk"
+		while ! ubiblock -r "/dev/$ubivol"; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 10 ]; then
+				echo "cannot remove $ubiblk"
+				[ -w /dev/kmsg ] && echo "sysupgrade: cannot remove $ubiblk" > /dev/kmsg 2>/dev/null
+				return 1
+			fi
+			sleep 1
+		done
+	fi
+}
+
+nand_remove_volume() {
+	local ubidev="$1"
+	local volname="$2"
+	local tries=0
+
+	while ! ubirmvol "/dev/$ubidev" -N "$volname"; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 10 ]; then
+			echo "cannot remove volume $volname on $ubidev"
+			[ -w /dev/kmsg ] && echo "sysupgrade: cannot remove volume $volname on $ubidev" > /dev/kmsg 2>/dev/null
 			return 1
 		fi
-	fi
+		sync
+		sleep 1
+	done
 }
 
 nand_attach_ubi() {
@@ -212,10 +235,10 @@ nand_upgrade_prepare_ubi() {
 	[ "$root_ubivol" ] && { nand_remove_ubiblock $root_ubivol || return 1; }
 	[ "$data_ubivol" ] && { nand_remove_ubiblock $data_ubivol || return 1; }
 
-	# kill volumes
-	[ "$kern_ubivol" ] && ubirmvol /dev/$kern_ubidev -N "$CI_KERNPART" || :
-	[ "$root_ubivol" ] && ubirmvol /dev/$root_ubidev -N "$CI_ROOTPART" || :
-	[ "$data_ubivol" ] && ubirmvol /dev/$data_ubidev -N rootfs_data || :
+	# kill volumes (retry briefly while lazy-unmounted overlay/ubiblock drains)
+	[ "$kern_ubivol" ] && { nand_remove_volume "$kern_ubidev" "$CI_KERNPART" || return 1; }
+	[ "$root_ubivol" ] && { nand_remove_volume "$root_ubidev" "$CI_ROOTPART" || return 1; }
+	[ "$data_ubivol" ] && { nand_remove_volume "$data_ubidev" rootfs_data || return 1; }
 
 	# create provisioning vol with the last volume ID, so the kernel and
 	# rootfs volumes keep their IDs; some devices hardcode them in root=
@@ -472,6 +495,7 @@ nand_do_upgrade_success() {
 nand_do_upgrade_failed() {
 	sync
 	echo "sysupgrade failed"
+	[ -w /dev/kmsg ] && echo "sysupgrade: nand_do_upgrade_failed, rebooting" > /dev/kmsg 2>/dev/null
 	# Should we reboot or bring up some failsafe mode instead?
 	umount -a
 	reboot -f

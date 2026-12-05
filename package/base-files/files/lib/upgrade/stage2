@@ -16,6 +16,10 @@ RAMFS_COPY_DATA=	# extra data files
 include /lib/upgrade
 
 
+stage2_kmsg() {
+	[ -w /dev/kmsg ] && echo "sysupgrade: $*" > /dev/kmsg 2>/dev/null
+}
+
 supivot() { # <new_root> <old_root>
 	/bin/mount | grep "on $1 type" 2>&- 1>&- || /bin/mount -o bind $1 $1
 	mkdir -p $1$2 $1/proc $1/sys $1/dev $1/tmp $1/overlay && \
@@ -64,9 +68,11 @@ switch_to_ramfs() {
 
 	supivot $RAM_ROOT /mnt || {
 		v "Failed to switch over to ramfs. Please reboot."
+		stage2_kmsg "supivot failed"
 		exit 1
 	}
 
+	/bin/sync
 	/bin/mount -o remount,ro /mnt
 	/bin/umount -l /mnt
 
@@ -81,8 +87,9 @@ switch_to_ramfs() {
 	}
 
 	grep /overlay /proc/mounts > /dev/null && {
-		/bin/mount -o noatime,remount,ro /overlay
-		/bin/umount -l /overlay
+		/bin/sync
+		/bin/mount -o noatime,remount,ro /overlay 2>/dev/null || :
+		/bin/umount /overlay 2>/dev/null || /bin/umount -l /overlay
 	}
 }
 
@@ -98,6 +105,7 @@ kill_remaining() { # [ <signal> [ <loop> ] ]
 	v "Sending $sig to remaining processes ..."
 
 	while $run; do
+		local found=0
 		run=false
 		for stat in /proc/[0-9]*/stat; do
 			[ -f "$stat" ] || continue
@@ -120,19 +128,30 @@ kill_remaining() { # [ <signal> [ <loop> ] ]
 
 			v "Sending signal $sig to $name ($pid)"
 			kill -$sig $pid 2>/dev/null
-
-			[ $loop -eq 1 ] && sleep 2 && run=true
+			found=1
 		done
+
+		if [ "$found" -eq 1 ] && [ "$loop" -eq 1 ]; then
+			sleep 2
+			run=true
+		fi
 
 		let loop_limit--
 		[ $loop_limit -eq 0 ] && {
 			v "Failed to kill all processes."
+			stage2_kmsg "kill_remaining($sig) failed to kill all processes"
 			exit 1
 		}
 	done
 }
 
+stage2_kmsg "stage2 start"
 indicate_upgrade
+
+# Stop helper daemons that may hold /dev/ubi0 or spawn children or override LEDs
+for service in pon-leds openclash-watchdog openclash ubihealthd; do
+	ubus call service delete '{ "name": "'"$service"'" }' 2>/dev/null
+done
 
 while read -r a b c; do
 	case "$a" in
@@ -150,15 +169,13 @@ for service in /etc/init.d/*; do
 	ubus call service delete '{ "name": "'"$service"'" }' 2>/dev/null
 done
 
-killall -9 telnetd 2>/dev/null
-killall -9 dropbear 2>/dev/null
-killall -9 ash 2>/dev/null
+killall -9 telnetd dropbear ash clash openclash_watch openclash_watchdog.sh ubihealthd 2>/dev/null
 
 kill_remaining TERM
 sleep 4
 kill_remaining KILL 1
 
-sleep 6
+sleep 3
 
 echo 3 > /proc/sys/vm/drop_caches
 
@@ -168,8 +185,10 @@ fi
 
 if [ -n "$(rootfs_type)" ]; then
 	v "Switching to ramdisk..."
+	stage2_kmsg "switching to ramdisk"
 	switch_to_ramfs
 fi
 
+stage2_kmsg "exec do_stage2"
 # Exec new shell from ramfs
 exec /bin/busybox ash -c "$COMMAND"

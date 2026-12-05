@@ -9,34 +9,76 @@ PROG=/usr/sbin/omcproxy
 #OPTIONS="-v"
 PROXIES=""
 
+omcproxy_resolve_device() {
+	local var="$1"
+	local iface="$2"
+	local dev="" proto=""
+
+	if ! network_get_device dev "$iface"; then
+		# Fallback to static UCI device when netifd state is transiently
+		# unavailable during a bridge/network reload, provided the netdev
+		# already exists in the kernel.
+		proto="$(uci -q get "network.$iface.proto")"
+		if [ "$proto" = "pppoe" ]; then
+			dev="pppoe-$iface"
+		else
+			dev="$(uci -q get "network.$iface.device")"
+		fi
+		[ -n "$dev" ] && [ -d "/sys/class/net/$dev" ] || dev=""
+	fi
+
+	[ -n "$dev" ] || return 1
+	eval "$var=\"\$dev\""
+	return 0
+}
+
+omcproxy_disable_rpf() {
+	local dev="$1"
+	[ -n "$dev" ] && [ -w "/proc/sys/net/ipv4/conf/$dev/rp_filter" ] && \
+		echo 0 > "/proc/sys/net/ipv4/conf/$dev/rp_filter" 2>/dev/null
+}
+
 omcproxy_add_proxy() {
-	local proxy scope uplink updevice downlinks
+	local proxy scope uplink updevice igmp_uplink igmpdevice downlinks
 
 	config_get uplink $1 uplink
 	[ -n "$uplink" ] || return
 
-	network_get_device updevice "$uplink" || {
+	omcproxy_resolve_device updevice "$uplink" || {
 		procd_append_param error "$uplink is not up"
-		return;
+		return
 	}
+	omcproxy_disable_rpf "$updevice"
+
+	config_get igmp_uplink $1 igmp_uplink
+	if [ -n "$igmp_uplink" ] && [ "$igmp_uplink" != "$uplink" ]; then
+		omcproxy_resolve_device igmpdevice "$igmp_uplink" || {
+			procd_append_param error "$igmp_uplink is not up"
+			return
+		}
+		omcproxy_disable_rpf "$igmpdevice"
+	fi
 
 	config_get downlinks $1 downlink
 	for downlink in $downlinks; do
 		local device
 
-		network_get_device device "$downlink" || {
+		omcproxy_resolve_device device "$downlink" || {
 			procd_append_param error "$downlink is not up"
-			continue;
+			continue
 		}
 
 		proxy="$proxy,$device"
 
 		# Disable in-kernel querier while ours is active, default is 1.
-		[ -f /sys/class/net/$device/bridge/multicast_querier ] && \
-			echo 0 > /sys/class/net/$device/bridge/multicast_querier
+		[ -f "/sys/class/net/$device/bridge/multicast_querier" ] && \
+			echo 0 > "/sys/class/net/$device/bridge/multicast_querier"
 	done
 
 	[ -n "$proxy" ] || return 0
+
+	[ -n "$igmpdevice" ] && [ "$igmpdevice" != "$updevice" ] && \
+		proxy="$proxy,igmp_uplink=$igmpdevice"
 
 	config_get scope $1 scope
 	[ -n "$scope" ] && proxy="$proxy,scope=$scope"
@@ -59,12 +101,13 @@ omcproxy_add_proxy() {
 }
 
 omcproxy_add_network_triggers() {
-	local uplink downlinks
+	local uplink igmp_uplink downlinks
 
 	config_get uplink $1 uplink
+	config_get igmp_uplink $1 igmp_uplink
 	config_get downlinks $1 downlink
 
-	for link in $uplink $downlinks; do
+	for link in $uplink $igmp_uplink $downlinks; do
 		local duplicate=0
 
 		for l in $LINKS; do
@@ -79,9 +122,10 @@ omcproxy_add_network_triggers() {
 }
 
 omcproxy_add_firewall_rules() {
-	local uplink downlinks
+	local uplink igmp_uplink downlinks
 
 	config_get uplink $1 uplink
+	config_get igmp_uplink $1 igmp_uplink
 	config_get downlinks $1 downlink
 
 	upzone=$(fw3 -q network $uplink 2>/dev/null)

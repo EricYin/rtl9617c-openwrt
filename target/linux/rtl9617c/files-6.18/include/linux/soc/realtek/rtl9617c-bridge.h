@@ -14,6 +14,7 @@ struct rtl9617c_bridge_frame {
 	u16 pon_gem;
 	u16 protocol, session, vid, ppp_protocol;
 	u8 source[6], destination[6], tags;
+	u8 wifi_miss;
 	struct rtl9617c_bridge_tag tag[2];
 };
 

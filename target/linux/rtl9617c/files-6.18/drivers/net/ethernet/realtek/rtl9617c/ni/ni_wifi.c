@@ -60,7 +60,7 @@ int rtl9617c_ni_wifi_detach(struct device *dev, unsigned int id)
 	rtl_fe_flush_port(ni->fe, endpoint->netdev);
 	ret = rtl_ni_dma_vp_drain_wait(&ni->dma);
 	if (ret)
-		return ret;
+		dev_warn(ni->dev, "Wi-Fi VP drain timed out: %d\n", ret);
 	usleep_range(1000, 2000);
 
 	for (c = 0; c < ni->qm.num_rxq; c++) {

@@ -293,6 +293,7 @@ struct rtl_ni_qm {
 	size_t lan_dq_size;
 	unsigned int lan_dq_bufs;
 	unsigned int num_rxq;
+	unsigned int wifi_radios;
 	struct rtl_ni_rxq rxq[RTL_NI_RX_QUEUES];
 	struct rtl_ni_pe_rx pe_rx[2];
 	bool ready;

@@ -604,7 +604,7 @@
  	default:
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -0,0 +1,1859 @@
+@@ -0,0 +1,1883 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -1657,11 +1657,37 @@
 +	}
 +}
 +
-+static void rtw89_wfo_count_sta_iter(void *data, struct ieee80211_sta *sta)
-+{
-+	unsigned int *count = data;
++struct rtw89_wfo_sta_replay {
++	struct rtw89_dev *rtwdev;
++	unsigned int count;
++};
 +
-+	(*count)++;
++static void rtw89_wfo_replay_sta_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw89_wfo_sta_replay *rs = data;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct ieee80211_vif *vif;
++	unsigned int macid;
++
++	if (!rtwsta->rtwvif)
++		return;
++	macid = rtw89_sta_get_main_macid(rtwsta);
++	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS)
++		return;
++	vif = rtwvif_to_vif(rtwsta->rtwvif);
++	rtw89_wfo_sta_add(rs->rtwdev, vif, sta);
++	rs->count++;
++}
++
++static unsigned int rtw89_wfo_replay_stas(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_wfo_sta_replay rs = { .rtwdev = rtwdev };
++
++	wiphy_lock(rtwdev->hw->wiphy);
++	ieee80211_iterate_stations_mtx(rtwdev->hw, rtw89_wfo_replay_sta_iter,
++				       &rs);
++	wiphy_unlock(rtwdev->hw->wiphy);
++	return rs.count;
 +}
 +
 +int rtl9617c_wfo_register_backend(const struct rtl9617c_wfo_backend_ops *ops)
@@ -1694,19 +1720,17 @@
 +			continue;
 +		}
 +		if (test_bit(RTW89_FLAG_RUNNING, rtwdev->flags)) {
-+			unsigned int stas = 0;
++			unsigned int replayed;
 +
-+			ieee80211_iterate_stations_atomic(rtwdev->hw,
-+							  rtw89_wfo_count_sta_iter,
-+							  &stas);
-+			if (!stas) {
-+				mutex_lock(&wfo->ctrl_mutex);
-+				ops->attach(wfo->wfo_ctx);
-+				mutex_unlock(&wfo->ctrl_mutex);
-+			} else {
++			err = rtw89_wfo_attach(rtwdev);
++			if (err) {
++				rtw89_warn(rtwdev, "RTL9617C WFO attach failed: %d\n",
++					   err);
++			} else if (READ_ONCE(wfo->attached)) {
++				replayed = rtw89_wfo_replay_stas(rtwdev);
 +				rtw89_info(rtwdev,
-+					   "RTL9617C WFO registered; will attach once %u active STA(s) reconnect\n",
-+					   stas);
++					   "RTL9617C WFO registered; attached and replayed %u STA(s)\n",
++					   replayed);
 +			}
 +		}
 +	}

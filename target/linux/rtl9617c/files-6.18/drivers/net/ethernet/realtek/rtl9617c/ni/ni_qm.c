@@ -533,18 +533,38 @@ static void rtl_ni_qm_wifi_radio_free_mem(struct rtl9617c_ni *ni,
 	}
 }
 
-static bool rtl_ni_qm_has_wifi_wfo(void)
+static unsigned int rtl_ni_qm_wifi_radio_count(struct rtl9617c_ni *ni)
 {
-	return of_machine_is_compatible("tianyi,tyfza1-2p5g");
+	u32 radios;
+
+	if (of_property_read_u32(ni->dev->of_node, "realtek,wifi-wfo-radios",
+				 &radios))
+		return 0;
+	if (radios > RTL_NI_WIFI_RADIOS) {
+		dev_warn(ni->dev,
+			 "realtek,wifi-wfo-radios=%u exceeds %u, clamping\n",
+			 radios, RTL_NI_WIFI_RADIOS);
+		return RTL_NI_WIFI_RADIOS;
+	}
+	return radios;
+}
+
+static bool rtl_ni_qm_has_wifi_wfo(struct rtl9617c_ni *ni)
+{
+	return ni->qm.wifi_radios > 0;
 }
 
 static int rtl_ni_qm_wifi_radio_alloc_mem(struct rtl9617c_ni *ni,
 					  unsigned int slot)
 {
-	const struct rtl_ni_wifi_rx_cfg *cfg = &rtl_ni_wifi_rx_cfgs[slot];
-	struct rtl_ni_wifi_radio *radio = &ni->wifi_radio[slot];
+	const struct rtl_ni_wifi_rx_cfg *cfg;
+	struct rtl_ni_wifi_radio *radio;
 	unsigned int c;
 
+	if (slot >= RTL_NI_WIFI_RADIOS)
+		return -EINVAL;
+	cfg = &rtl_ni_wifi_rx_cfgs[slot];
+	radio = &ni->wifi_radio[slot];
 	if (radio->epp)
 		return 0;
 
@@ -944,6 +964,8 @@ int rtl_ni_qm_wifi_radio_attach(struct rtl9617c_ni *ni, unsigned int slot,
 	bool was_ready = radio->pool_ready;
 	int ret;
 
+	if (slot >= ni->qm.wifi_radios)
+		return -ENODEV;
 	if (ni->qm.pe_rx[slot].active)
 		return -EBUSY;
 	if (!ni->qm.ready)
@@ -1279,7 +1301,7 @@ static int rtl_ni_qm_lan_deepq(struct rtl9617c_ni *ni)
 			 lower_32_bits(qm->lan_dq_dma) | RTL_QM_EQ_CFG0_EN,
 			 FIELD_PREP(RTL_QM_EQ_CFG1_TOTAL_BUFS, count) |
 			 FIELD_PREP(RTL_QM_EQ_CFG1_BID_START,
-				    rtl_ni_qm_has_wifi_wfo() ?
+				    rtl_ni_qm_has_wifi_wfo(ni) ?
 				    QM_LAN_DQ_DDR_BID_BASE_WIFI :
 				    QM_LAN_DQ_DDR_BID_BASE),
 			 QM_EQ_CFG2_HEAD_DEFAULT |
@@ -1520,7 +1542,7 @@ static int rtl_ni_qm_cpu_credits(struct rtl9617c_ni *ni)
 static int rtl_ni_qm_lan_dq_alloc(struct rtl9617c_ni *ni)
 {
 	struct rtl_ni_qm *qm = &ni->qm;
-	unsigned int ddr_bufs = rtl_ni_qm_has_wifi_wfo() ?
+	unsigned int ddr_bufs = rtl_ni_qm_has_wifi_wfo(ni) ?
 				QM_LAN_DQ_DDR_BUFS_WIFI : QM_LAN_DQ_DDR_BUFS;
 	size_t size = (size_t)ddr_bufs * RTL_NI_DQ_BUF_SIZE;
 	struct device_node *np;
@@ -1667,6 +1689,7 @@ int rtl_ni_qm_alloc(struct rtl9617c_ni *ni)
 	unsigned int c;
 	int ret;
 
+	qm->wifi_radios = rtl_ni_qm_wifi_radio_count(ni);
 	for (c = 0; c < qm->num_rxq; c++) {
 		struct rtl_ni_rxq *rxq = &qm->rxq[c];
 		struct page_pool_params pp_params = {
@@ -1717,13 +1740,11 @@ int rtl_ni_qm_alloc(struct rtl9617c_ni *ni)
 		rtl_ni_qm_free(ni);
 		return ret;
 	}
-	if (rtl_ni_qm_has_wifi_wfo()) {
-		for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
-			ret = rtl_ni_qm_wifi_radio_alloc_mem(ni, c);
-			if (ret) {
-				rtl_ni_qm_free(ni);
-				return ret;
-			}
+	for (c = 0; c < qm->wifi_radios; c++) {
+		ret = rtl_ni_qm_wifi_radio_alloc_mem(ni, c);
+		if (ret) {
+			rtl_ni_qm_free(ni);
+			return ret;
 		}
 	}
 	return 0;
@@ -1736,7 +1757,7 @@ void rtl_ni_qm_free(struct rtl9617c_ni *ni)
 
 	rtl_ni_qm_drain_slots(ni);
 	rtl_ni_qm_lan_dq_free(ni);
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+	for (c = 0; c < qm->wifi_radios; c++)
 		rtl_ni_qm_wifi_radio_free_mem(ni, &ni->wifi_radio[c]);
 	for (c = 0; c < qm->num_rxq; c++) {
 		if (!qm->rxq[c].pool)
@@ -1812,7 +1833,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	qm->ready = false;
 	for (c = 0; c < qm->num_rxq; c++)
 		qm->rxq[c].ready = false;
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+	for (c = 0; c < qm->wifi_radios; c++)
 		ni->wifi_radio[c].pool_ready = false;
 
 	rtl_ni_rmw(ni, RTL_TE_CB_CTRL, RTL_TE_CB_SCAN_EN, 0);
@@ -1904,7 +1925,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 			     FIELD_PREP(RTL_QM_PKT_BUF_TAIL_REST,
 					RTL_NI_QM_TAILROOM / 16));
 	}
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+	for (c = 0; c < qm->wifi_radios; c++)
 		rtl_ni_qm_wifi_radio_eq_setup(ni, c);
 	rtl_ni_write(ni, RTL_QM_HDM_WRITE_PROTECT,
 		     RTL_QM_HDM_WRITE_PROTECT_UNLOCK);
@@ -1987,7 +2008,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	ret = rtl_ni_qm_cpu_credits(ni);
 	if (ret)
 		goto err_drain;
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
+	for (c = 0; c < qm->wifi_radios; c++) {
 		ret = rtl_ni_qm_wifi_radio_pool_init(ni, c);
 		if (ret)
 			goto err_drain;
@@ -2046,7 +2067,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 					 c, ret);
 		}
 	}
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++) {
+	for (c = 0; c < qm->wifi_radios; c++) {
 		if (ni->wifi_radio[c].active) {
 			ret = rtl_ni_qm_wifi_radio_program_locked(ni, c);
 			if (ret)
@@ -2072,7 +2093,7 @@ void rtl_ni_qm_stop(struct rtl9617c_ni *ni)
 	ni->qm.ready = false;
 	for (c = 0; c < ni->qm.num_rxq; c++)
 		ni->qm.rxq[c].ready = false;
-	for (c = 0; c < RTL_NI_WIFI_RADIOS; c++)
+	for (c = 0; c < ni->qm.wifi_radios; c++)
 		ni->wifi_radio[c].pool_ready = false;
 	if (ni->qm.lan_dq_bufs)
 		rtl_ni_qm_lan_dq_enable(ni, false);

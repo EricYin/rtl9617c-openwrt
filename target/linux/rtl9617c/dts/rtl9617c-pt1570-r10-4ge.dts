@@ -181,6 +181,7 @@
 
 &ni {
 	memory-region = <&lan_deepq>;
+	realtek,wifi-wfo-radios = <2>;
 	nvmem-cells = <&base_mac 0>;
 	nvmem-cell-names = "mac-address";
 	status = "okay";

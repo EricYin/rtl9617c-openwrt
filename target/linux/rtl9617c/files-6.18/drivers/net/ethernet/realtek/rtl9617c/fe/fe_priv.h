@@ -141,6 +141,7 @@ struct rtl_fe_flow {
 	struct list_head mcast_l3_list;
 	struct rcu_head rcu;
 	unsigned long cookie;
+	u64 gen;
 	unsigned long lastused;
 	struct rtl_fe_port *input;
 	struct rtl_fe_port *output;
@@ -286,6 +287,7 @@ struct rtl_fe {
 	struct list_head dest_macs;
 	struct list_head blocks;
 	struct rhashtable cookies;
+	atomic64_t flow_gen;
 	void *memory;
 	dma_addr_t dma;
 	struct notifier_block netdev_nb;

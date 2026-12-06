@@ -2883,6 +2883,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->mcast_mcgid = RTL_FE_MCAST_NONE;
 	flow->mcast_hw_index = RTL_FE_MCAST_NONE;
 	flow->cookie = cookie ?: (unsigned long)flow;
+	flow->gen = atomic64_inc_return(&fe->flow_gen);
 	flow->hash_index = index;
 	flow->crc16 = crc16;
 	flow->kind = data->kind;

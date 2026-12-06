@@ -46,6 +46,32 @@ struct rtl_fe_bridge_hook {
 	struct nf_hook_ops ops;
 };
 
+struct rtl_fe_bridge_flush {
+	struct list_head list;
+	unsigned int ifindex;
+	unsigned int bridge_ifindex;
+	u8 addr[ETH_ALEN];
+	u16 vid;
+	bool has_addr;
+};
+
+struct rtl_fe_bridge_snap {
+	unsigned long cookie;
+	u64 gen;
+	struct net *net;
+	unsigned int bridge_index;
+	unsigned int bridge_ingress;
+	unsigned int bridge_egress;
+	u8 source[ETH_ALEN];
+	u8 destination[ETH_ALEN];
+	unsigned long lastused;
+	u16 vid;
+	u16 mcast_hw_index;
+	bool mcast;
+	bool refreshed;
+	bool expire;
+};
+
 struct rtl_fe_bridge {
 	struct rtl_fe *fe;
 	struct delayed_work work;
@@ -54,6 +80,7 @@ struct rtl_fe_bridge {
 	struct notifier_block switchdev_blocking_nb;
 	struct nf_hook_ops hooks[2];
 	struct list_head ingress_hooks;
+	struct list_head flush_list;
 	spinlock_t pending_lock;
 	unsigned int read;
 	unsigned int write;
@@ -401,20 +428,26 @@ static bool rtl_fe_bridge_ports(struct net *net, unsigned int index,
 				const u8 *source, const u8 *destination,
 				u16 vid, bool mcast)
 {
-	struct net_device *brdev = __dev_get_by_index(net, index);
-	struct net_device *in = __dev_get_by_index(net, ingress);
-	struct net_device *out = __dev_get_by_index(net, egress);
+	struct net_device *brdev, *in, *out;
+	bool ok = false;
 
+	rcu_read_lock();
+	brdev = dev_get_by_index_rcu(net, index);
+	in = dev_get_by_index_rcu(net, ingress);
+	out = dev_get_by_index_rcu(net, egress);
 	if (!brdev || !in || !out || !netif_running(in) || !netif_running(out) ||
 	    !netif_carrier_ok(in) || !netif_carrier_ok(out) ||
-	    netdev_master_upper_dev_get(in) != brdev ||
-	    netdev_master_upper_dev_get(out) != brdev ||
+	    netdev_master_upper_dev_get_rcu(in) != brdev ||
+	    netdev_master_upper_dev_get_rcu(out) != brdev ||
 	    br_port_get_stp_state(in) != BR_STATE_FORWARDING ||
 	    br_port_get_stp_state(out) != BR_STATE_FORWARDING)
-		return false;
+		goto out_unlock;
 	if (br_fdb_find_port(brdev, source, vid) != in)
-		return false;
-	return mcast || br_fdb_find_port(brdev, destination, vid) == out;
+		goto out_unlock;
+	ok = mcast || br_fdb_find_port(brdev, destination, vid) == out;
+out_unlock:
+	rcu_read_unlock();
+	return ok;
 }
 
 static bool rtl_fe_bridge_known(struct rtl_fe *fe, const struct rtl_fe_rule *data,
@@ -577,46 +610,90 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 	return 0;
 }
 
-static void rtl_fe_bridge_age(struct rtl_fe *fe, struct rtl_fe_flow *flow,
-			      bool flush)
+static bool rtl_fe_bridge_age_hw(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 {
-	struct net *net = dev_net(flow->input->netdev);
-	struct net_device *brdev;
-	unsigned long lifetime;
 	unsigned int age;
-	u16 cur_hw = RTL_FE_MCAST_NONE;
-	u8 mcast_ports = 0;
 
-	brdev = __dev_get_by_index(net, flow->bridge_index);
-	if (flush || !rtl_fe_bridge_ports(net, flow->bridge_index,
-					  flow->bridge_ingress, flow->bridge_egress,
-					  flow->ethernet_source, flow->destination,
-					  flow->bridge_vid, flow->mcast) ||
-	    (flow->mcast && (rtl_fe_bridge_host_joined(brdev, flow->destination) ||
-			     !rtl_fe_mcast_lookup_hw(fe, flow->bridge_index,
-						     flow->destination,
-						     flow->bridge_vid, &cur_hw,
-						     &mcast_ports) ||
-			     cur_hw != flow->mcast_hw_index))) {
-		rtl_fe_delete(fe, flow);
-		return;
-	}
-
-	lifetime = clock_t_to_jiffies(br_get_ageing_time(brdev));
 	if (rtl_fe_age_read(fe, flow->hash_index, &age))
-		return;
+		return false;
 	if (age > 1) {
 		rtl_fe_age_write(fe, flow->hash_index, 1);
 		flow->lastused = jiffies;
-		br_fdb_refresh_offload(__dev_get_by_index(net, flow->bridge_ingress),
-				       flow->ethernet_source, flow->bridge_vid, true);
-		if (!flow->mcast)
-			br_fdb_refresh_offload(__dev_get_by_index(net,
-								  flow->bridge_egress),
-					       flow->destination,
-					       flow->bridge_vid, false);
-	} else if (lifetime && time_after(jiffies, flow->lastused + lifetime)) {
-		rtl_fe_delete(fe, flow);
+		return true;
+	}
+	return false;
+}
+
+static bool rtl_fe_bridge_snap_valid(struct rtl_fe *fe,
+				     struct rtl_fe_bridge_snap *snap)
+{
+	struct net_device *brdev;
+	unsigned long lifetime;
+	u16 cur_hw = RTL_FE_MCAST_NONE;
+	u8 mcast_ports = 0;
+
+	brdev = __dev_get_by_index(snap->net, snap->bridge_index);
+	if (!brdev ||
+	    !rtl_fe_bridge_ports(snap->net, snap->bridge_index,
+				 snap->bridge_ingress, snap->bridge_egress,
+				 snap->source, snap->destination,
+				 snap->vid, snap->mcast) ||
+	    (snap->mcast && (rtl_fe_bridge_host_joined(brdev, snap->destination) ||
+			     !rtl_fe_mcast_lookup_hw(fe, snap->bridge_index,
+						     snap->destination, snap->vid,
+						     &cur_hw,
+						     &mcast_ports) ||
+			     cur_hw != snap->mcast_hw_index)))
+		return false;
+
+	if (snap->refreshed) {
+		struct net_device *in_dev;
+
+		in_dev = __dev_get_by_index(snap->net, snap->bridge_ingress);
+		if (in_dev)
+			br_fdb_refresh_offload(in_dev, snap->source,
+					       snap->vid, true);
+		if (!snap->mcast) {
+			struct net_device *out_dev;
+
+			out_dev = __dev_get_by_index(snap->net,
+						     snap->bridge_egress);
+			if (out_dev)
+				br_fdb_refresh_offload(out_dev,
+						       snap->destination,
+						       snap->vid, false);
+		}
+		return true;
+	}
+
+	lifetime = clock_t_to_jiffies(br_get_ageing_time(brdev));
+	return !lifetime || !time_after(jiffies, snap->lastused + lifetime);
+}
+
+static bool rtl_fe_bridge_flush_match(const struct rtl_fe_bridge_flush *entry,
+				      const struct rtl_fe_flow *flow)
+{
+	if (entry->has_addr) {
+		if (entry->bridge_ifindex &&
+		    flow->bridge_index != entry->bridge_ifindex)
+			return false;
+		if (flow->bridge_vid != entry->vid)
+			return false;
+		return ether_addr_equal(flow->ethernet_source, entry->addr) ||
+		       ether_addr_equal(flow->destination, entry->addr);
+	}
+	return flow->bridge_index == entry->ifindex ||
+	       flow->bridge_ingress == entry->ifindex ||
+	       flow->bridge_egress == entry->ifindex;
+}
+
+static void rtl_fe_bridge_free_flushes(struct list_head *flushes)
+{
+	struct rtl_fe_bridge_flush *entry, *next;
+
+	list_for_each_entry_safe(entry, next, flushes, list) {
+		list_del(&entry->list);
+		kfree(entry);
 	}
 }
 
@@ -624,21 +701,95 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 {
 	struct rtl_fe_bridge *bridge = container_of(to_delayed_work(work),
 						    struct rtl_fe_bridge, work);
-	bool flush = atomic_xchg(&bridge->flush, 0);
-	unsigned int budget = FE_BRIDGE_PENDING;
+	bool flush_all = atomic_xchg(&bridge->flush, 0);
+	struct rtl_fe_bridge_snap *snaps = NULL;
+	unsigned int snap_cap = 0, snap_cnt = 0, i;
 	struct rtl_fe *fe = bridge->fe;
+	unsigned int budget = FE_BRIDGE_PENDING;
 	struct rtl_fe_flow *flow, *next;
+	struct rtl_fe_bridge_flush *entry;
+	LIST_HEAD(flushes);
+	bool has_expire = false;
 	bool active = false;
 
-	rtnl_lock();
+	spin_lock_bh(&bridge->pending_lock);
+	list_splice_init(&bridge->flush_list, &flushes);
+	spin_unlock_bh(&bridge->pending_lock);
+
 	mutex_lock(&fe->lock);
 	list_for_each_entry_safe(flow, next, &fe->bridge_flows, bridge_list) {
-		if (flow->deleting || flow->input->retired || flow->output->retired)
+		bool hit = false;
+
+		if (flow->deleting || flow->input->retired || flow->output->retired) {
 			rtl_fe_delete(fe, flow);
-		else
-			rtl_fe_bridge_age(fe, flow, flush);
+			continue;
+		}
+		if (flush_all) {
+			rtl_fe_delete(fe, flow);
+			continue;
+		}
+		list_for_each_entry(entry, &flushes, list) {
+			if (rtl_fe_bridge_flush_match(entry, flow)) {
+				rtl_fe_delete(fe, flow);
+				hit = true;
+				break;
+			}
+		}
+		if (hit)
+			continue;
+		snap_cap++;
+	}
+	if (snap_cap)
+		snaps = kvcalloc(snap_cap, sizeof(*snaps), GFP_KERNEL);
+	if (snaps) {
+		list_for_each_entry(flow, &fe->bridge_flows, bridge_list) {
+			struct rtl_fe_bridge_snap *s;
+
+			if (snap_cnt >= snap_cap)
+				break;
+			s = &snaps[snap_cnt++];
+			s->cookie = flow->cookie;
+			s->gen = flow->gen;
+			s->net = get_net(dev_net(flow->input->netdev));
+			s->bridge_index = flow->bridge_index;
+			s->bridge_ingress = flow->bridge_ingress;
+			s->bridge_egress = flow->bridge_egress;
+			ether_addr_copy(s->source, flow->ethernet_source);
+			ether_addr_copy(s->destination, flow->destination);
+			s->vid = flow->bridge_vid;
+			s->mcast = flow->mcast;
+			s->mcast_hw_index = flow->mcast_hw_index;
+			s->refreshed = rtl_fe_bridge_age_hw(fe, flow);
+			s->lastused = flow->lastused;
+		}
+	}
+	mutex_unlock(&fe->lock);
+
+	rtl_fe_bridge_free_flushes(&flushes);
+
+	rtnl_lock();
+	for (i = 0; i < snap_cnt; i++) {
+		if (!rtl_fe_bridge_snap_valid(fe, &snaps[i])) {
+			snaps[i].expire = true;
+			has_expire = true;
+		}
 	}
 
+	mutex_lock(&fe->lock);
+	if (has_expire) {
+		for (i = 0; i < snap_cnt; i++) {
+			if (!snaps[i].expire)
+				continue;
+			list_for_each_entry_safe(flow, next, &fe->bridge_flows,
+						 bridge_list) {
+				if (flow->cookie == snaps[i].cookie &&
+				    flow->gen == snaps[i].gen) {
+					rtl_fe_delete(fe, flow);
+					break;
+				}
+			}
+		}
+	}
 	while (budget--) {
 		struct rtl_fe_bridge_packet packet;
 
@@ -664,6 +815,10 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 	mutex_unlock(&fe->lock);
 	rtnl_unlock();
 
+	for (i = 0; i < snap_cnt; i++)
+		put_net(snaps[i].net);
+	kvfree(snaps);
+
 	if (active && !READ_ONCE(bridge->stopping))
 		queue_delayed_work(system_wq, &bridge->work, HZ);
 }
@@ -673,6 +828,46 @@ static void rtl_fe_bridge_invalidate(struct rtl_fe_bridge *bridge, bool flush)
 	atomic_inc(&bridge->epoch);
 	if (flush)
 		atomic_set(&bridge->flush, 1);
+	mod_delayed_work(system_wq, &bridge->work, 0);
+}
+
+static void rtl_fe_bridge_queue_flush(struct rtl_fe_bridge *bridge,
+				      struct net_device *dev,
+				      const u8 *addr, u16 vid)
+{
+	struct rtl_fe_bridge_flush *entry;
+	struct net_device *upper;
+
+	if (!dev) {
+		rtl_fe_bridge_invalidate(bridge, true);
+		return;
+	}
+
+	entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
+	if (!entry) {
+		rtl_fe_bridge_invalidate(bridge, true);
+		return;
+	}
+	entry->ifindex = dev->ifindex;
+	entry->bridge_ifindex = 0;
+	if (netif_is_bridge_master(dev)) {
+		entry->bridge_ifindex = dev->ifindex;
+	} else {
+		rcu_read_lock();
+		upper = netdev_master_upper_dev_get_rcu(dev);
+		if (upper && netif_is_bridge_master(upper))
+			entry->bridge_ifindex = upper->ifindex;
+		rcu_read_unlock();
+	}
+	entry->vid = vid;
+	entry->has_addr = addr != NULL;
+	if (addr)
+		ether_addr_copy(entry->addr, addr);
+
+	spin_lock_bh(&bridge->pending_lock);
+	list_add_tail(&entry->list, &bridge->flush_list);
+	spin_unlock_bh(&bridge->pending_lock);
+	atomic_inc(&bridge->epoch);
 	mod_delayed_work(system_wq, &bridge->work, 0);
 }
 
@@ -691,6 +886,7 @@ static int rtl_fe_bridge_netdev_event(struct notifier_block *nb,
 	case NETDEV_UNREGISTER:
 		rtl_fe_mcast_port_gone(bridge->fe, dev);
 		rtl_fe_bridge_hook_dev(bridge, dev, false);
+		rtl_fe_bridge_queue_flush(bridge, dev, NULL, 0);
 		break;
 	case NETDEV_DOWN:
 	case NETDEV_CHANGE:
@@ -698,7 +894,7 @@ static int rtl_fe_bridge_netdev_event(struct notifier_block *nb,
 	case NETDEV_PRECHANGEUPPER:
 	case NETDEV_CHANGEINFODATA:
 	case NETDEV_CHANGEADDR:
-		rtl_fe_bridge_invalidate(bridge, true);
+		rtl_fe_bridge_queue_flush(bridge, dev, NULL, 0);
 		break;
 	}
 	return NOTIFY_DONE;
@@ -710,11 +906,18 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 {
 	switch (event) {
 	case SWITCHDEV_FDB_ADD_TO_DEVICE:
-	case SWITCHDEV_FDB_DEL_TO_DEVICE:
-		rtl_fe_bridge_invalidate(bridge, false);
+	case SWITCHDEV_FDB_DEL_TO_DEVICE: {
+		struct switchdev_notifier_fdb_info *fdb = ptr;
+
+		rtl_fe_bridge_queue_flush(bridge,
+					  switchdev_notifier_info_to_dev(&fdb->info),
+					  fdb->addr, fdb->vid);
 		break;
+	}
 	case SWITCHDEV_PORT_OBJ_ADD:
-	case SWITCHDEV_PORT_OBJ_DEL:
+	case SWITCHDEV_PORT_OBJ_DEL: {
+		struct switchdev_notifier_port_obj_info *info = ptr;
+
 		/* The bridge enqueues MDB objects with SWITCHDEV_F_DEFER, so
 		 * the blocking chain runs them from switchdev's deferred
 		 * workqueue (process context).  PORT_MDB updates MCE + ARB MC
@@ -726,7 +929,12 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 			rtl_fe_mcast_mdb_event(bridge->fe, event, ptr);
 		rtl_fe_bridge_invalidate(bridge, true);
 		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
+		if (info)
+			rtl_fe_bridge_queue_flush(bridge,
+						  switchdev_notifier_info_to_dev(&info->info),
+						  NULL, 0);
 		break;
+	}
 	case SWITCHDEV_PORT_ATTR_SET: {
 		const struct switchdev_notifier_port_attr_info *info = ptr;
 
@@ -738,6 +946,10 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 				"mcast: PORT_MROUTER attribute not offloaded\n");
 		rtl_fe_bridge_invalidate(bridge, true);
 		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
+		if (info)
+			rtl_fe_bridge_queue_flush(bridge,
+						  switchdev_notifier_info_to_dev(&info->info),
+						  NULL, 0);
 		break;
 	}
 	}
@@ -768,9 +980,21 @@ void rtl_fe_bridge_flow_removed(struct rtl_fe *fe)
 
 static void rtl_fe_bridge_drain(struct rtl_fe_bridge *bridge)
 {
+	struct rtl_fe_bridge_flush *flush, *next;
+	LIST_HEAD(flushes);
+
+	spin_lock_bh(&bridge->pending_lock);
+	list_splice_init(&bridge->flush_list, &flushes);
+	spin_unlock_bh(&bridge->pending_lock);
+
 	while (bridge->read != bridge->write) {
 		put_net(bridge->pending[bridge->read].net);
 		bridge->read = (bridge->read + 1) % FE_BRIDGE_PENDING;
+	}
+
+	list_for_each_entry_safe(flush, next, &flushes, list) {
+		list_del(&flush->list);
+		kfree(flush);
 	}
 }
 
@@ -785,6 +1009,7 @@ struct rtl_fe_bridge *rtl_fe_bridge_start(struct rtl_fe *fe)
 
 	bridge->fe = fe;
 	INIT_LIST_HEAD(&bridge->ingress_hooks);
+	INIT_LIST_HEAD(&bridge->flush_list);
 	spin_lock_init(&bridge->pending_lock);
 	INIT_DELAYED_WORK(&bridge->work, rtl_fe_bridge_work);
 	bridge->netdev_nb.notifier_call = rtl_fe_bridge_netdev_event;

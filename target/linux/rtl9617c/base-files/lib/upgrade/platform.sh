@@ -27,6 +27,9 @@ platform_check_image() {
 		fit_check_image "$1"
 		return $?
 		;;
+	youhua,pt1570-r10-4ge)
+		pt1570_check_fit_volume && fit_check_image "$1"
+		;;
 	*)
 		echo "Unsupported board: $board" >&2
 		return 1
@@ -45,6 +48,9 @@ platform_do_upgrade() {
 	youhua,pt1500-h01-2p5g|\
 	tianyi,tyfza1-2p5g)
 		fit_do_upgrade "$1"
+		;;
+	youhua,pt1570-r10-4ge)
+		pt1570_check_fit_volume && fit_do_upgrade "$1"
 		;;
 	*)
 		echo "Unsupported board: $board" >&2

@@ -29,7 +29,8 @@ tianyi,tyfza1-4ge)
     ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY2" "lan3"
     ucidef_set_led_netdev "lan4" "LAN4" "LED_EPHY3" "lan4"
 	;;
-youhua,pt1570-r10-4ge)
+youhua,pt1570-r10-4ge|\
+tianyi,tyfza1-2p5g-asic)
     ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
     ucidef_set_led_netdev "lan1" "LAN1" "LED_EPHY3" "lan1"
     ucidef_set_led_netdev "lan2" "LAN2" "LED_EPHY2" "lan2"

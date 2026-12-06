@@ -12,7 +12,8 @@ case "$board" in
 youhua,pt1570-r10-4ge|\
 youhua,pt1570-h10-cu-2p5g|\
 tianyi,tyfza1-2p5g|\
-tianyi,tyfza1-4ge)
+tianyi,tyfza1-4ge|\
+tianyi,tyfza1-2p5g-asic)
 	ucidef_set_country "CN"
 	;;
 esac

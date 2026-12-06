@@ -18,7 +18,8 @@ rtl9617c_setup_interfaces()
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
 	tianyi,tyfza1-2p5g|\
-	tianyi,tyfza1-4ge)
+	tianyi,tyfza1-4ge|\
+	tianyi,tyfza1-2p5g-asic)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
 	*)

@@ -19,7 +19,8 @@ youhua,pt1570-h10-cu-2p5g)
     ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY2" "lan3"
     ucidef_set_led_netdev "lan4" "LAN4" "LED_EPHY3" "lan4"
 	;;
-tianyi,tyfza1-2p5g)
+tianyi,tyfza1-2p5g|\
+tianyi,tyfza1-4ge)
     ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
     # lan1 (2.5G) jack lamp is gpio-driven on this board (EPHY0); the
     # RTL8221B LED engine node in the dts only overrides it.

@@ -912,6 +912,7 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 		rtl_fe_bridge_queue_flush(bridge,
 					  switchdev_notifier_info_to_dev(&fdb->info),
 					  fdb->addr, fdb->vid);
+		rtl_fe_invalidate_wifi_mac(bridge->fe, fdb->addr);
 		break;
 	}
 	case SWITCHDEV_PORT_OBJ_ADD:

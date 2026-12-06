@@ -291,6 +291,12 @@ struct rtl_fe {
 	void *memory;
 	dma_addr_t dma;
 	struct notifier_block netdev_nb;
+	struct notifier_block neigh_nb;
+	struct work_struct neigh_work;
+	spinlock_t neigh_lock;
+	u8 neigh_macs[16][ETH_ALEN];
+	unsigned int neigh_count;
+	bool neigh_flush_all;
 	unsigned int bindings;
 	bool pon_attached;
 	bool enabled;
@@ -388,6 +394,7 @@ int rtl_fe_vlan_tpid(__be16 protocol);
 int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
 		   unsigned long cookie, struct rtl_fe_flow **out);
 int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow);
+void rtl_fe_invalidate_wifi_mac(struct rtl_fe *fe, const u8 *addr);
 int rtl_fe_napt6_reload(struct rtl_fe *fe);
 
 struct rtl9617c_bridge_tag;

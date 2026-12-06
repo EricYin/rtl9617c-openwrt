@@ -26,6 +26,7 @@
 #include <net/flow_offload.h>
 #include <net/ip_tunnels.h>
 #include <net/ndisc.h>
+#include <net/netevent.h>
 #include <net/pkt_cls.h>
 
 #include "../ni/ni_te_flow.h"
@@ -4199,6 +4200,87 @@ static int rtl_fe_netdev_event(struct notifier_block *nb, unsigned long event,
 	return NOTIFY_DONE;
 }
 
+static void rtl_fe_neigh_work(struct work_struct *work)
+{
+	struct rtl_fe *fe = container_of(work, struct rtl_fe, neigh_work);
+	struct rtl_fe_flow *flow, *next;
+	u8 macs[16][ETH_ALEN];
+	unsigned int count, i;
+	unsigned long flags;
+	bool flush_all;
+
+	spin_lock_irqsave(&fe->neigh_lock, flags);
+	count = fe->neigh_count;
+	flush_all = fe->neigh_flush_all;
+	if (count)
+		memcpy(macs, fe->neigh_macs, count * ETH_ALEN);
+	fe->neigh_count = 0;
+	fe->neigh_flush_all = false;
+	spin_unlock_irqrestore(&fe->neigh_lock, flags);
+
+	if (!flush_all && !count)
+		return;
+
+	mutex_lock(&fe->lock);
+	list_for_each_entry_safe(flow, next, &fe->flows, list) {
+		bool hit = flush_all;
+
+		if (!flow->installed || flow->mcast || flow->bridge_index)
+			continue;
+		if (!flow->input->wifi_id && !flow->output->wifi_id)
+			continue;
+		for (i = 0; !hit && i < count; i++) {
+			if (ether_addr_equal(flow->destination, macs[i]) ||
+			    ether_addr_equal(flow->ethernet_source, macs[i]))
+				hit = true;
+		}
+		if (hit)
+			rtl_fe_delete(fe, flow);
+	}
+	mutex_unlock(&fe->lock);
+}
+
+void rtl_fe_invalidate_wifi_mac(struct rtl_fe *fe, const u8 *addr)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (!READ_ONCE(fe->enabled))
+		return;
+
+	spin_lock_irqsave(&fe->neigh_lock, flags);
+	if (!addr) {
+		fe->neigh_flush_all = true;
+	} else if (!fe->neigh_flush_all) {
+		for (i = 0; i < fe->neigh_count; i++) {
+			if (ether_addr_equal(fe->neigh_macs[i], addr)) {
+				spin_unlock_irqrestore(&fe->neigh_lock, flags);
+				return;
+			}
+		}
+		if (fe->neigh_count < ARRAY_SIZE(fe->neigh_macs))
+			ether_addr_copy(fe->neigh_macs[fe->neigh_count++], addr);
+		else
+			fe->neigh_flush_all = true;
+	}
+	spin_unlock_irqrestore(&fe->neigh_lock, flags);
+	schedule_work(&fe->neigh_work);
+}
+
+static int rtl_fe_neigh_event(struct notifier_block *nb, unsigned long event,
+			      void *ptr)
+{
+	struct rtl_fe *fe = container_of(nb, struct rtl_fe, neigh_nb);
+	struct neighbour *n = ptr;
+
+	if (event != NETEVENT_NEIGH_UPDATE || !READ_ONCE(fe->enabled))
+		return NOTIFY_DONE;
+	if (n->nud_state & NUD_VALID)
+		return NOTIFY_DONE;
+	rtl_fe_invalidate_wifi_mac(fe, n->ha);
+	return NOTIFY_DONE;
+}
+
 static void rtl_fe_axi_reorder(struct rtl_fe *fe)
 {
 	writel(15, fe->axi + FE_REORDER_CTRL);
@@ -4227,8 +4309,10 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	fe->lan_deepq = lan_deepq;
 	fe->te = te;
 	mutex_init(&fe->lock);
+	spin_lock_init(&fe->neigh_lock);
 	INIT_DELAYED_WORK(&fe->cleanup_work, rtl_fe_cleanup_work);
 	INIT_DELAYED_WORK(&fe->acct_work, rtl_fe_acct_work);
+	INIT_WORK(&fe->neigh_work, rtl_fe_neigh_work);
 	INIT_LIST_HEAD(&fe->ports);
 	INIT_LIST_HEAD(&fe->flows);
 	INIT_LIST_HEAD(&fe->wifi_peers);
@@ -4302,9 +4386,16 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	if (ret)
 		goto stop_mcast_l3;
 
+	fe->neigh_nb.notifier_call = rtl_fe_neigh_event;
+	ret = register_netevent_notifier(&fe->neigh_nb);
+	if (ret)
+		goto unregister_netdev;
+
 	rtl_fe_debugfs_init(fe);
 	return fe;
 
+unregister_netdev:
+	unregister_netdevice_notifier(&fe->netdev_nb);
 stop_mcast_l3:
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
@@ -4335,6 +4426,8 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
+	unregister_netevent_notifier(&fe->neigh_nb);
+	cancel_work_sync(&fe->neigh_work);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
 	mutex_lock(&fe->lock);

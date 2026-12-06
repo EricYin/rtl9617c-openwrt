@@ -11,14 +11,11 @@
 #include <linux/ppp_defs.h>
 #include <linux/rtnetlink.h>
 #include <linux/slab.h>
+#include <linux/soc/realtek/rtl9617c-bridge.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
-#include <net/netdev_rx_queue.h>
-#include <net/rps.h>
 #include <linux/rtl9617c-wifi.h>
 #include "rtl9617c_ni.h"
-
-#define RTL_WIFI_RPS_LOG 10
 
 struct rtl_wifi_port {
 	struct list_head list;
@@ -26,14 +23,37 @@ struct rtl_wifi_port {
 	struct nf_hook_ops hook;
 	unsigned int id;
 	bool hooked;
-#ifdef CONFIG_RFS_ACCEL
-	struct rps_dev_flow_table rps;
-#endif
 };
 
 static LIST_HEAD(wifi_ports);
+static atomic_long_t wifi_miss_drops;
 static struct device *wifi_ni;
 static bool wifi_registered;
+
+static bool wifi_miss_test_and_clear(struct sk_buff *skb)
+{
+	struct rtl9617c_bridge_frame *frame;
+
+	frame = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
+	if (!frame || !frame->wifi_miss)
+		return false;
+	frame->wifi_miss = 0;
+	return true;
+}
+
+static bool wifi_miss_set(struct sk_buff *skb)
+{
+	struct rtl9617c_bridge_frame *frame;
+	bool existed = skb_ext_exist(skb, SKB_EXT_RTL9617C_BRIDGE);
+
+	frame = skb_ext_add(skb, SKB_EXT_RTL9617C_BRIDGE);
+	if (!frame)
+		return false;
+	if (!existed)
+		memset(frame, 0, sizeof(*frame));
+	frame->wifi_miss = 1;
+	return true;
+}
 
 static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 				 const struct nf_hook_state *state)
@@ -44,10 +64,8 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 	unsigned int offset = 0;
 	int ret;
 
-	if (skb->rtl9617c_wifi_miss) {
-		skb->rtl9617c_wifi_miss = 0;
+	if (wifi_miss_test_and_clear(skb))
 		return NF_ACCEPT;
-	}
 	if (!rtl9617c_ni_wifi_enabled(wifi_ni) || skb_is_gso(skb) ||
 	    skb->ip_summed == CHECKSUM_PARTIAL || skb_mac_header_len(skb) != ETH_HLEN ||
 	    is_multicast_ether_addr(eth_hdr(skb)->h_dest))
@@ -120,8 +138,17 @@ static void wifi_receive(struct rtl9617c_ni_wifi_endpoint *endpoint,
 		skb_set_network_header(skb, depth);
 		dev_queue_xmit(skb);
 	} else {
+		long drops;
+
 		skb->protocol = eth_type_trans(skb, endpoint->netdev);
-		skb->rtl9617c_wifi_miss = 1;
+		if (!wifi_miss_set(skb)) {
+			drops = atomic_long_inc_return(&wifi_miss_drops);
+			dev_warn_ratelimited(&endpoint->netdev->dev,
+					     "skb ext alloc failed, frame dropped (%ld)\n",
+					     drops);
+			dev_kfree_skb_any(skb);
+			return;
+		}
 		napi_gro_receive(napi, skb);
 	}
 }
@@ -144,33 +171,21 @@ static int wifi_hook(struct rtl_wifi_port *port)
 	if (ret)
 		return ret;
 	port->hooked = true;
-#ifdef CONFIG_RFS_ACCEL
-	rcu_assign_pointer(netdev->_rx->rtl9617c_wifi_rps, &port->rps);
-#endif
 	return 0;
 }
 
 static int wifi_add(struct net_device *netdev)
 {
 	struct rtl_wifi_port *port;
-	size_t size = sizeof(*port);
 	int ret;
 
 	port = wifi_port(netdev);
 	if (port)
 		return port->hooked ? 0 : wifi_hook(port);
 
-#ifdef CONFIG_RFS_ACCEL
-	size = struct_size(port, rps.flows, BIT(RTL_WIFI_RPS_LOG));
-#endif
-	port = kvzalloc(size, GFP_KERNEL);
+	port = kvzalloc(sizeof(*port), GFP_KERNEL);
 	if (!port)
 		return -ENOMEM;
-#ifdef CONFIG_RFS_ACCEL
-	port->rps.log = RTL_WIFI_RPS_LOG;
-	for (unsigned int i = 0; i < BIT(RTL_WIFI_RPS_LOG); i++)
-		port->rps.flows[i].cpu = RPS_NO_CPU;
-#endif
 	port->endpoint.netdev = netdev;
 	port->endpoint.receive = wifi_receive;
 	ret = rtl9617c_ni_wifi_attach(wifi_ni, &port->endpoint);
@@ -211,9 +226,6 @@ static void wifi_del(struct rtl_wifi_port *port)
 	if (ret)
 		netdev_warn(port->endpoint.netdev,
 			    "NI Wi-Fi detach reported %d, port released\n", ret);
-#ifdef CONFIG_RFS_ACCEL
-	rcu_assign_pointer(port->endpoint.netdev->_rx->rtl9617c_wifi_rps, NULL);
-#endif
 	list_del(&port->list);
 	kvfree_rcu_mightsleep(port);
 }

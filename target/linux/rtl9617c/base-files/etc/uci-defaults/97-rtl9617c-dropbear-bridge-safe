@@ -1,0 +1,13 @@
+#!/bin/sh
+
+# Dropbear's default DirectInterface='lan' uses SO_BINDTODEVICE on br-lan.
+# Whenever netifd rebuilds br-lan (e.g. toggling igmp_snooping or IPTV ports),
+# the kernel closes the bound socket and locks out SSH until dropbear restarts.
+# Listen on 0.0.0.0:22 instead and rely on fw4 (lan input ACCEPT, wan/iptv REJECT).
+if [ "$(uci -q get dropbear.main.DirectInterface)" = "lan" ]; then
+	uci -q delete dropbear.main.DirectInterface
+	uci -q delete dropbear.main._direct
+	uci -q commit dropbear
+fi
+
+exit 0

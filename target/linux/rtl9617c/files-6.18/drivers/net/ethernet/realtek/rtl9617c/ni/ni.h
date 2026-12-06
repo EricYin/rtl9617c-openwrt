@@ -325,6 +325,7 @@ struct rtl9617c_ni {
 	spinlock_t rx_lock;
 	struct mutex lock;
 	unsigned int users;
+	bool engine_started;
 	bool rx_active;
 	bool timer_armed;
 	bool tx_stopped;
@@ -461,6 +462,8 @@ void rtl_ni_ports_rss_apply(void);
 void rtl_ni_mib_init(struct rtl9617c_ni *ni);
 void rtl_ni_mib_exit(struct rtl9617c_ni *ni);
 int rtl_ni_mib_update(struct rtl9617c_ni *ni, unsigned int port);
+int rtl_ni_mib_port_stats64(struct rtl9617c_ni *ni, unsigned int port,
+			    struct rtnl_link_stats64 *stats);
 int rtl_ni_get_sset_count(struct net_device *dev, int sset);
 void rtl_ni_get_strings(struct net_device *dev, u32 stringset, u8 *data);
 void rtl_ni_get_ethtool_stats(struct net_device *dev,

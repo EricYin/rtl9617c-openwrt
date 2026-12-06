@@ -150,12 +150,15 @@ int rtl_pon_epon_sla_set(struct rtl9617c_pon *pon, const u8 *data, size_t count)
 		return ret;
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	if (!rtl_pon_mode_is_epon(pon->mode) || readl(pon->mac + VOQ_MODE) != 0)
+	if (!rtl_pon_mode_is_epon(pon->mode))
 		ret = -EOPNOTSUPP;
 	else if (channel >= 8 || channel >= pon->llid_count)
 		ret = -EINVAL;
-	else if (!pon->puc_configured || !pon->mpcp_enabled || !(pon->registered & BIT(channel)))
+	else if (!pon->puc_configured || !rtl_pon_puc_ready(pon) ||
+		 !pon->mpcp_enabled || !(pon->registered & BIT(channel)))
 		ret = -EAGAIN;
+	else if (readl(pon->mac + VOQ_MODE) != 0)
+		ret = -EOPNOTSUPP;
 	else if (get_unaligned_be64(data + 1) != pon->epon_llid_epoch[channel])
 		ret = -ESTALE;
 	else {

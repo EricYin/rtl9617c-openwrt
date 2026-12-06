@@ -10,7 +10,8 @@ board=$(board_name)
 
 case "$board" in
 youhua,pt1500-h10-2p5g|\
-youhua,pt1500-h01-2p5g)
+youhua,pt1500-h01-2p5g|\
+youhua,pt1570-h10-cu-2p5g)
     ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
     # LAN1 (2.5G) lamp is driven by the RTL8221B LED engine (link/activity);
     # bind a trigger to 4f4329118.mdio:06:blue:lan only to override it.

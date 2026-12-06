@@ -194,6 +194,10 @@ ssize_t rtl_pon_pdc_state(struct rtl9617c_pon *pon, char *buf)
 	unsigned int i;
 	int ret;
 
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_pdc_ready(pon))
+		return sysfs_emit(buf, "configured=%u error=%d state=reset\n",
+				  pon->pdc_configured, pon->pdc_error);
 	length = sysfs_emit(buf, "configured=%u error=%d control=%08x counter_cfg=%08x\n",
 		pon->pdc_configured, pon->pdc_error, readl(pon->mac + PDC_CTRL), readl(pon->mac + PDC_COUNTER));
 	for (i = 0; i < ARRAY_SIZE(sample); i++) {

@@ -54,6 +54,7 @@
 #define RTL_FE_CLS_MCGID_L3FE		16
 #define RTL_FE_FDB_WORDS		4
 #define RTL_FE_SMAC_WORDS		5
+#define RTL_FE_RX_COUNTER_WORDS		8
 #define RTL_FE_COUNTER_WORDS		7
 #define RTL_FE_CAM_WORDS		5
 
@@ -432,6 +433,8 @@ int rtl_fe_smac_read(struct rtl_fe *fe, unsigned int index,
 		     u32 words[RTL_FE_SMAC_WORDS]);
 int rtl_fe_smac_write(struct rtl_fe *fe, unsigned int index,
 		      const u32 words[RTL_FE_SMAC_WORDS]);
+int rtl_fe_rx_counter_read(struct rtl_fe *fe, unsigned int index,
+			   u32 words[RTL_FE_RX_COUNTER_WORDS]);
 int rtl_fe_counter_read(struct rtl_fe *fe, unsigned int index,
 			u32 words[RTL_FE_COUNTER_WORDS]);
 int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
@@ -483,12 +486,28 @@ int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
 #define RTL_FE_ARB_MC_FIB_DATA2		0x1638
 #define RTL_FE_MCAST_POLL_COUNT		10000
 #define RTL_FE_MC_LDPID			0x1bU
+#define RTL_FE_MC_L3FE_LDPID		0x20U
+#define RTL_FE_MC_DPB_PATTERN		4U
+#define RTL_FE_MC_DPB_ENTRIES		8U
 #define RTL_FE_MC_PDPID			11U
 #define RTL_FE_L3FE_PSPID		10U
 #define RTL_FE_MCE_PSPID		11U
 #define RTL_NI_GLB_INTERNAL_PORT_ID_CFG2 0xa1c0
 #define RTL_NI_DEMUX_CFG1_MC_MASK	GENMASK(23, 22)
+#define RTL_NI_DEMUX_CFG2_MC_MASK	GENMASK(1, 0)
+#define RTL_NI_DEMUX_L3QM		0U
 #define RTL_NI_DEMUX_L2FE		2U
+/* Read-only pipeline Header-A debug tap registers (ca-ne.ko) */
+#define RTL_FE_GLB_DBG_SEL		0x30b8
+#define RTL_FE_GLB_DBG_DATA		0x30bc
+#define RTL_FE_L3FE_PE_HDRA_LO		0x1c0U
+#define RTL_FE_L3FE_PE_HDRA_HI		0x1c1U
+#define RTL_L2FE_PP_HDRA_HI		0x11c8
+#define RTL_L2FE_PP_HDRA_LO		0x11cc
+#define RTL_L2FE_PE_HDRA_HI		0x176c
+#define RTL_L2FE_PE_HDRA_LO		0x1770
+#define RTL_L2TM_BM_TX_HDRA_HI		0x2180
+#define RTL_L2TM_BM_TX_HDRA_LO		0x2184
 
 /* L3PE dual-header tables (spec phase0-re3-dualhdr-mc-napt6 §1.1/§1.2).
  *

@@ -72,7 +72,8 @@ static int rtl_ni_mib_read_raw(struct rtl9617c_ni *ni, unsigned int port,
 #include <linux/u64_stats_sync.h>
 #include "ni_ext.h"
 
-#define RTL_NI_TOTAL_PORT_SLOTS		7
+#define RTL_NI_TOTAL_PORT_SLOTS		8
+#define RTL_NI_PORT_PON			7
 #define RTL_NI_MIB_ACCESS_BIT		BIT(31)
 #define RTL_NI_XGE_CNT_MASK		GENMASK_ULL(47, 0)
 
@@ -298,7 +299,7 @@ void rtl_ni_mib_record_ge(unsigned int port, const u64 *v)
 	struct rtl_ni_mib_stats_cache *c;
 	u64 rx_pkts, tx_pkts, rx_crc, rx_len, rx_err, tx_err;
 
-	if (port >= RTL_NI_GE_PORTS)
+	if (port >= RTL_NI_GE_PORTS && port != RTL_NI_PORT_PON)
 		return;
 
 	c = &rtl_ni_stats_cache[port];
@@ -363,6 +364,23 @@ void rtl_ni_get_stats64(struct net_device *dev,
 	} while (u64_stats_fetch_retry(&c->syncp, start));
 }
 
+int rtl_ni_mib_port_stats64(struct rtl9617c_ni *ni, unsigned int port,
+			    struct rtnl_link_stats64 *stats)
+{
+	struct rtl_ni_mib_stats_cache *c;
+	u64 v[16];
+
+	if (!ni || !stats || (port >= RTL_NI_GE_PORTS && port != RTL_NI_PORT_PON))
+		return -EINVAL;
+
+	lockdep_assert_held(&ni->mib_lock);
+	rtl_ni_ge_snapshot_read(ni, port, v);
+	rtl_ni_mib_record_ge(port, v);
+	c = &rtl_ni_stats_cache[port];
+	*stats = c->stats;
+	return 0;
+}
+
 int rtl_ni_mib_update(struct rtl9617c_ni *ni, unsigned int port)
 {
 	u64 raw[RTL9617C_NI_MIB_COUNTERS];
@@ -419,13 +437,13 @@ static void rtl_ni_mib_work(struct work_struct *work)
 					    port, ret);
 	}
 	mutex_unlock(&ni->mib_lock);
-	schedule_delayed_work(&ni->mib_work, HZ);
+	schedule_delayed_work(&ni->mib_work, msecs_to_jiffies(250));
 }
 
 void rtl_ni_mib_init(struct rtl9617c_ni *ni)
 {
 	INIT_DELAYED_WORK(&ni->mib_work, rtl_ni_mib_work);
-	schedule_delayed_work(&ni->mib_work, HZ);
+	schedule_delayed_work(&ni->mib_work, msecs_to_jiffies(250));
 }
 
 void rtl_ni_mib_exit(struct rtl9617c_ni *ni)

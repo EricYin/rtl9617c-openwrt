@@ -10,7 +10,17 @@
 ssize_t rtl_pon_mpcp_state(struct rtl9617c_pon *pon, char *buf)
 {
 	unsigned int channel;
-	ssize_t length = sysfs_emit(buf,
+	ssize_t length;
+
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_mode_is_epon(pon->mode))
+		return -EOPNOTSUPP;
+	if (!rtl_pon_epon_mac_ready(pon))
+		return sysfs_emit(buf,
+			"configured=%u enabled=%u mac=%pM llids=%u registered=%08x waiting=%08x state=reset\n",
+			pon->mpcp_configured, pon->mpcp_enabled, pon->onu_mac, pon->llid_count,
+			pon->registered, pon->waiting);
+	length = sysfs_emit(buf,
 		"configured=%u enabled=%u mac=%pM llids=%u registered=%08x waiting=%08x attempts=%u events=%u irq_count=%u frames=%u cfg0=%08x cfg=%08x sync=%08x timers=%08x register_timeout=%08x laser_time=%08x mapping=%08x init=%08x start=%08x register_flag=%u nacks=%u silence_scope=shared-engine silence_ms=%u epochs=",
 		pon->mpcp_configured, pon->mpcp_enabled, pon->onu_mac, pon->llid_count,
 		pon->registered, pon->waiting, pon->registration_attempts, pon->registration_events,
@@ -34,6 +44,12 @@ ssize_t rtl_pon_llid_table(struct rtl9617c_pon *pon, char *buf)
 {
 	ssize_t length = 0;
 	unsigned int i;
+
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_mode_is_epon(pon->mode))
+		return -EOPNOTSUPP;
+	if (!rtl_pon_epon_mac_ready(pon))
+		return 0;
 	for (i = 0; i < 64; i++) {
 		u32 value = readl(pon->mac + LLID_TABLE + i * 4);
 		if (!(value & BIT(23)))

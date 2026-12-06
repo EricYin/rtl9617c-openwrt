@@ -405,10 +405,12 @@ void rtl_pon_gpon_stop_locked(struct rtl9617c_pon *pon)
 	pon->itu_line_epoch++;
 	rtl_pon_itu_paths_invalidate(pon, pon->mode);
 	pon->gpon_omcc_ready = false;
-	writel(0, pon->mac + RTL_GPON_6088);
-	writel(0, pon->mac + RTL_GPON_6090);
 	rtl_pon_update(pon->top_irq + 4, BIT(0), 0);
-	rtl_gpon_active(&io, false);
+	if (rtl_pon_gpon_mac_ready(pon)) {
+		writel(0, pon->mac + RTL_GPON_6088);
+		writel(0, pon->mac + RTL_GPON_6090);
+		rtl_gpon_active(&io, false);
+	}
 	gpiod_set_value_cansleep(pon->tx_disable, 1);
 	if (recovering) {
 		/* Explicit stop aborts the owned PUC/GTC transaction, as deinit does. */

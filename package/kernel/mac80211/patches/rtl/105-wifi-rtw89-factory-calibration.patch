@@ -42,98 +42,6 @@ index 15e553d..81659a8 100644
  	const struct rtw89_pci_info *pci_info;
  	const struct rtw89_rfe_parms *rfe_parms;
  	struct rtw89_hal hal;
-diff --git a/drivers/net/wireless/realtek/rtw89/core.h.orig b/drivers/net/wireless/realtek/rtw89/core.h.orig
-index 031c6c6..15e553d 100644
---- a/drivers/net/wireless/realtek/rtw89/core.h.orig
-+++ b/drivers/net/wireless/realtek/rtw89/core.h.orig
-@@ -175,6 +175,7 @@ enum rtw89_core_chip_id {
- 	RTL8851B,
- 	RTL8922A,
- 	RTL8922D,
-+	RTL8192XB,
- };
- 
- enum rtw89_core_chip_cid {
-@@ -4646,6 +4647,8 @@ struct rtw89_chanctx_listener {
- #define RTW89_NHM_TH_NUM 11
- #define RTW89_NHM_RPT_NUM 12
- 
-+struct rtw89_chip_variant;
-+
- struct rtw89_chip_info {
- 	enum rtw89_core_chip_id chip_id;
- 	enum rtw89_chip_gen chip_gen;
-@@ -4657,6 +4660,7 @@ struct rtw89_chip_info {
- 	u8 bbmcu_nr;
- 	u32 needed_fw_elms;
- 	const struct rtw89_fw_blacklist *fw_blacklist;
-+	const struct rtw89_chip_variant *ap_variant;
- 	u32 fifo_size;
- 	bool small_fifo_size;
- 	u32 dle_scc_rsvd_size;
-@@ -4792,11 +4796,23 @@ struct rtw89_chip_info {
- 	unsigned long default_quirks; /* bitmap of rtw89_quirks */
- };
- 
-+struct rtw89_phy_rfe_table_set {
-+	u8 rfe_type;
-+	const struct rtw89_phy_table *bb_table;
-+	const struct rtw89_phy_table *bb_gain_table;
-+	const struct rtw89_phy_table *rf_table[RF_PATH_MAX];
-+	const struct rtw89_rfe_parms *rfe_parms;
-+	const struct rtw89_txpwr_track_cfg *trk_cfg;
-+};
-+
- struct rtw89_chip_variant {
- 	bool no_mcs_12_13: 1;
-+	bool ap_fw: 1;
- 	u32 fw_min_ver_code;
- 	const struct rtw89_fw_def *fw_def_override;
- 	const struct rtw89_qta_def *qta_def_override;
-+	const struct rtw89_phy_rfe_table_set *rfe_tables;
-+	u8 n_rfe_tables;
- };
- 
- union rtw89_bus_info {
-@@ -5703,6 +5719,7 @@ struct rtw89_agc_gaincode_set {
- #define FA_TH_NUM 4
- #define TIA_LNA_OP1DB_NUM 8
- #define LNA_GAIN_NUM 7
-+#define WB_GIDX_LNA_TIA_NUM 16
- #define TIA_GAIN_NUM 2
- struct rtw89_dig_info {
- 	struct rtw89_agc_gaincode_set cur_gaincode;
-@@ -6145,6 +6162,11 @@ struct rtw89_phy_bb_gain_info {
- 	s8 lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][LNA_GAIN_NUM];
- 	s8 tia_lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
- 			[LNA_GAIN_NUM + 1]; /* TIA0_LNA0~6 + TIA1_LNA6 */
-+	u32 wb_gidx_elna[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX];
-+	u8 wb_gidx_lna_tia[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
-+			  [WB_GIDX_LNA_TIA_NUM];
-+	u32 gs_idx[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][2];
-+	u8 g_elna[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][2];
- 	s8 rpl_ofst_20[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX];
- 	s8 rpl_ofst_40[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
- 		      [RTW89_BB_RXSC_NUM_40];
-@@ -8054,6 +8076,18 @@ struct rtw89_bb_ctx *rtw89_get_bb_ctx(struct rtw89_dev *rtwdev,
- 	return &rtwdev->bbs[phy_idx];
- }
- 
-+static inline bool rtw89_is_rtl8852c_mac(struct rtw89_dev *rtwdev)
-+{
-+	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
-+
-+	return chip_id == RTL8852C || chip_id == RTL8192XB;
-+}
-+
-+static inline bool rtw89_is_ap_fw(struct rtw89_dev *rtwdev)
-+{
-+	return rtwdev->variant && rtwdev->variant->ap_fw;
-+}
-+
- static inline bool rtw89_is_rtl885xb(struct rtw89_dev *rtwdev)
- {
- 	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
 diff --git a/drivers/net/wireless/realtek/rtw89/efuse.c b/drivers/net/wireless/realtek/rtw89/efuse.c
 index 89d4b1b..9e238bd 100644
 --- a/drivers/net/wireless/realtek/rtw89/efuse.c
@@ -170,7 +78,7 @@ new file mode 100644
 index 0000000..8d15e7d
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,227 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
 +#include <linux/nvmem-consumer.h>
@@ -261,15 +169,6 @@ index 0000000..8d15e7d
 +
 +	ether_addr_copy(cal->mac, blk + RTW89_FACTORY_CAL_OFF_MAC);
 +
-+	ofst = RTW89_FACTORY_CAL_OFF_DIFF;
-+	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
-+		for (j = 0; j < RTW89_FACTORY_TSSI_DIFF_NUM; j++) {
-+			cal->tssi_gain_diff[i][j] =
-+				(s8)blk[ofst + i * RTW89_FACTORY_TSSI_DIFF_NUM + j];
-+			cal->tssi_cw_diff[i][j] =
-+				(s8)blk[ofst + (RTW89_FACTORY_PATH_NUM + i) * RTW89_FACTORY_TSSI_DIFF_NUM + j];
-+		}
-+
 +	ofst = RTW89_FACTORY_CAL_OFF_BW_DIFF;
 +	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
 +		for (j = 0; j < RTW89_FACTORY_TSSI_BW_NUM; j++) {
@@ -289,14 +188,17 @@ index 0000000..8d15e7d
 +	if (cal)
 +		return cal->valid ? cal : NULL;
 +
++	ret = rtw89_factory_nvmem_read(rtwdev, RTW89_FACTORY_CELL_NAME,
++				       &buf, &len);
++	if (ret == -EPROBE_DEFER)
++		return NULL;
++
 +	cal = devm_kzalloc(rtwdev->dev, sizeof(*cal), GFP_KERNEL);
 +	if (!cal)
 +		return NULL;
 +
 +	rtwdev->factory_cal = cal;
 +
-+	ret = rtw89_factory_nvmem_read(rtwdev, RTW89_FACTORY_CELL_NAME,
-+				       &buf, &len);
 +	if (ret)
 +		return NULL;
 +
@@ -409,7 +311,7 @@ new file mode 100644
 index 0000000..2454149
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
 +#ifndef __RTW89_FACTORY_H__
@@ -437,8 +339,6 @@ index 0000000..2454149
 +	s8 tssi_cck[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_CCK_NUM];
 +	s8 tssi_mcs_2g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_2G_NUM];
 +	s8 tssi_mcs_5g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_5G_NUM];
-+	s8 tssi_gain_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
-+	s8 tssi_cw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
 +	s8 tssi_bw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_BW_NUM]
 +		       [RTW89_FACTORY_TSSI_MCS_5G_NUM];
 +};

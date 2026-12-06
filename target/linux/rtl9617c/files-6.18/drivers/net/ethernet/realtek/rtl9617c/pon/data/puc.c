@@ -305,6 +305,11 @@ ssize_t rtl_pon_puc_state(struct rtl9617c_pon *pon, char *buf)
 	unsigned int i;
 	int ret;
 
+	lockdep_assert_held(&pon->lock);
+	if (!rtl_pon_puc_ready(pon))
+		return sysfs_emit(buf, "configured=%u error=%d state=reset ni_report=%08x\n",
+				  pon->puc_configured, pon->puc_error,
+				  rtl9617c_ni_report_state(pon->ni_dev));
 	length = sysfs_emit(buf,
 		"configured=%u error=%d bm=%08x status=%08x config=%08x mode=%08x btc=%08x report=%08x thresholds=%08x/%08x limits=%08x/%08x/%08x backpressure=%08x valid=%08x/%08x/%08x/%08x agr=%08x/%08x ni_report=%08x\n",
 		pon->puc_configured, pon->puc_error, readl(pon->mac + BM_STATUS), readl(pon->mac + PUC_STATUS),

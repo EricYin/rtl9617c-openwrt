@@ -226,6 +226,22 @@ int rtl9617c_ni_mib_read(struct device *dev, unsigned int port,
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_mib_read);
 
+int rtl9617c_ni_port_mib_stats64(struct device *dev, unsigned int port,
+				 struct rtnl_link_stats64 *stats)
+{
+	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
+	int ret;
+
+	if (!ni || !stats)
+		return -EINVAL;
+
+	mutex_lock(&ni->mib_lock);
+	ret = rtl_ni_mib_port_stats64(ni, port, stats);
+	mutex_unlock(&ni->mib_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_port_mib_stats64);
+
 int rtl9617c_ni_fe_add_port(struct device *dev, struct net_device *netdev,
 			    unsigned int llid)
 {

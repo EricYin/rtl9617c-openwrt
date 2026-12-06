@@ -395,6 +395,7 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 		goto err_mpcp;
 	}
 	pon_debug_init(pon);
+	rtl_pon_mib_init(pon);
 	return 0;
 err_mpcp:
 	writel(0, pon->top_irq + 4);
@@ -420,6 +421,7 @@ static void rtl9617c_pon_shutdown(struct platform_device *pdev)
 	synchronize_irq(pon->mpcp_irq);
 	mutex_unlock(&pon->control_lock);
 	rtl_pon_serdes_stop_work(pon);
+	rtl_pon_mib_stop(pon);
 }
 
 static void rtl9617c_pon_remove(struct platform_device *pdev)

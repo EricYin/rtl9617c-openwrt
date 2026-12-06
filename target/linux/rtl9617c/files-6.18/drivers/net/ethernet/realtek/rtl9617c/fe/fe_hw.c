@@ -172,7 +172,8 @@ static void rtl_fe_action_pack(u32 *words, unsigned int word_count,
 			       action->egress_interface, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_IP_TTL_DEC, l3, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_IP_TTL_ZERO_DISCARD_EN, l3, napt6);
-	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX_VLD, l3, napt6);
+	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX_VLD,
+			       l3 && !action->mcast, napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_MAC_DA_IDX, action->mac_da_index,
 			       napt6);
 	rtl_fe_action_set_mode(words, RTL_FE_CHK_MSK_PTR, action->check_mask,
@@ -1166,6 +1167,14 @@ int rtl_fe_smac_write(struct rtl_fe *fe, unsigned int index,
 {
 	return rtl_fe_table_write(fe, RTL_FE_CAM_CMD, (3 << 16) | index,
 				  RTL_FE_CAM_DATA, words, RTL_FE_SMAC_WORDS);
+}
+
+int rtl_fe_rx_counter_read(struct rtl_fe *fe, unsigned int index,
+			   u32 words[RTL_FE_RX_COUNTER_WORDS])
+{
+	return rtl_fe_table_read(fe, RTL_FE_RX_COUNTER_CMD, index,
+				 RTL_FE_RX_COUNTER_DATA, words,
+				 RTL_FE_RX_COUNTER_WORDS);
 }
 
 int rtl_fe_counter_read(struct rtl_fe *fe, unsigned int index,

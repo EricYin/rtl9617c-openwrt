@@ -26,6 +26,7 @@
  */
 #define FE_INTERFACES			32
 #define FE_COUNTERS			32
+#define FE_ACCT_MAX_DEVS		3
 #define FE_TUNNEL_EIF_RESERVE		8
 #define FE_SOURCE_MACS			15
 #define FE_LAN_PORTS			5
@@ -41,6 +42,7 @@
 struct rtl_fe_bridge;
 struct rtl_fe_cls_state;
 struct rtl_fe_mcast;
+struct rtl_fe_mcast_l3;
 struct rtl_fe_napt6;
 struct rtl_fe_tunnel;
 struct rtl_itu_paths;
@@ -88,12 +90,36 @@ struct rtl_fe_dest_mac {
 	bool ready;
 };
 
+struct rtl_fe_acct_dev {
+	int ifindex;
+	u8 trim;
+};
+
+struct rtl_fe_acct_chain {
+	u8 count;
+	struct rtl_fe_acct_dev devs[FE_ACCT_MAX_DEVS];
+};
+
+struct rtl_fe_rx_acct {
+	struct rtl_fe_acct_chain chain;
+	unsigned int users;
+	u64 rx_bytes_prev;
+	u32 rx_packets_prev;
+	u64 total_bytes;
+	u64 total_packets;
+};
+
 struct rtl_fe_interface {
 	unsigned int users;
 	u32 saved;
 	unsigned int source_mac;
 	unsigned int pppoe;
 	bool counted;
+	struct rtl_fe_acct_chain acct;
+	u64 tx_bytes_prev;
+	u32 tx_packets_prev;
+	u64 total_bytes;
+	u64 total_packets;
 };
 
 struct rtl_fe_mtu {
@@ -112,6 +138,7 @@ struct rtl_fe_flow {
 	struct list_head list;
 	struct list_head retry;
 	struct list_head bridge_list;
+	struct list_head mcast_l3_list;
 	struct rcu_head rcu;
 	unsigned long cookie;
 	unsigned long lastused;
@@ -147,7 +174,10 @@ struct rtl_fe_flow {
 	u8 bridge_tags;
 	struct rtl_fe_bridge_tag bridge_tag[2];
 	bool mcast;
+	bool mcast_l3;
+	u16 mcast_mcgid;
 	u16 mcast_hw_index;
+	void *mcast_l3_meta;
 	bool source_owned;
 	bool interface_owned;
 	bool mtu_owned;
@@ -172,6 +202,9 @@ struct rtl_fe_flow {
 	u8 dual_index;
 	u16 l2tp_alt_sport;
 	bool mirror_flow;
+	u8 rx_acct_idx;
+	bool rx_acct_owned;
+	bool hw_counted;
 	bool counted;
 	bool hashed;
 	bool published;
@@ -228,6 +261,8 @@ struct rtl_fe_rule {
 	u8 ethernet_bytes;
 	u8 source[ETH_ALEN];
 	u8 destination[ETH_ALEN];
+	struct rtl_fe_acct_chain in_acct;
+	struct rtl_fe_acct_chain out_acct;
 };
 
 struct rtl_fe {
@@ -241,11 +276,13 @@ struct rtl_fe {
 	void __iomem *axi;
 	struct mutex lock;
 	struct delayed_work cleanup_work;
+	struct delayed_work acct_work;
 	struct list_head ports;
 	struct list_head flows;
 	struct list_head wifi_peers;
 	struct list_head retries;
 	struct list_head bridge_flows;
+	struct list_head mcast_l3_flows;
 	struct list_head dest_macs;
 	struct list_head blocks;
 	struct rhashtable cookies;
@@ -287,12 +324,14 @@ struct rtl_fe {
 	u32 map_saved[FE_LPB_ENTRIES][4];
 	struct rtl_fe_mac source_macs[FE_SOURCE_MACS];
 	struct rtl_fe_interface interfaces[FE_INTERFACES];
+	struct rtl_fe_rx_acct rx_acct[FE_INTERFACES];
 	struct rtl_fe_mtu mtus[FE_MTUS];
 	struct rtl_itu_paths *itu_paths;
 	struct net_device *itu_netdev;
 	struct rtl_fe_bridge *bridge;
 	struct rtl_fe_cls_state *cls;
 	struct rtl_fe_mcast *mcast;
+	struct rtl_fe_mcast_l3 *mcast_l3;
 	struct rtl_fe_napt6 *napt6;
 	struct rtl_fe_tunnel *tunnel;
 	struct dentry *debugfs;
@@ -349,8 +388,13 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
 int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow);
 int rtl_fe_napt6_reload(struct rtl_fe *fe);
 
+struct rtl9617c_bridge_tag;
+
 int rtl_fe_itu_rule(struct rtl_fe_rule *rule);
 int rtl_fe_itu_learn(struct rtl_fe_rule *rule, unsigned int gem, u64 generation);
+int rtl_fe_itu_mcast_downstream(struct rtl_fe_rule *rule, unsigned int gem,
+				u64 generation, u8 wire_tags,
+				const struct rtl9617c_bridge_tag *wire_tag);
 
 struct rtl_fe_bridge *rtl_fe_bridge_start(struct rtl_fe *fe);
 void rtl_fe_bridge_stop(struct rtl_fe_bridge *bridge);

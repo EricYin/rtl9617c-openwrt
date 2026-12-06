@@ -20,9 +20,9 @@ define Device/Default
 endef
 
 
-# 1. PON / QoS / PE offload
+# 1. PON / QoS / PE offload & IPTV multicast proxy
 RTL9617C_COMMON_PACKAGES := \
-	rtl9617c-pon-control rtl9617c-pe-offload \
+	omcproxy rtl9617c-pon-control rtl9617c-pe-offload \
 	luci-app-rtl9617c-pon luci-app-rtl9617c-qos-v2 luci-app-rtl9617c-pe
 
 # 2. Web & 中文
@@ -34,6 +34,11 @@ RTL9617C_COMMON_PACKAGES += \
 # 3. Network debugging and tools
 RTL9617C_COMMON_PACKAGES += \
 	iperf3 ethtool ip-full tc curl htop openssl-util mtr socat conntrack
+
+# 4. Transparent proxy / TUN / socket diag kernel modules (must match local kernel vermagic)
+RTL9617C_COMMON_PACKAGES += \
+	kmod-inet-diag kmod-netlink-diag kmod-nft-tproxy kmod-nft-socket kmod-tun \
+	kmod-nft-compat kmod-ipt-core kmod-ipt-nat kmod-ipt-extra kmod-ipt-tproxy kmod-ipt-ipset
 
 define Device/youhua_pt1500_h10_2p5g
   DEVICE_VENDOR := Youhua
@@ -56,6 +61,17 @@ define Device/youhua_pt1500_h01_2p5g
   DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES)
 endef
 TARGET_DEVICES += youhua_pt1500_h01_2p5g
+
+define Device/youhua_pt1570_h10_cu_2p5g
+  DEVICE_VENDOR := Youhua
+  DEVICE_MODEL := PT1570-H10-CU
+  DEVICE_VARIANT := 2.5G
+  SUPPORTED_DEVICES := youhua,pt1570-h10-cu-2p5g
+  DEVICE_DTS := rtl9617c-pt1570-h10-cu
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
+	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe
+endef
+TARGET_DEVICES += youhua_pt1570_h10_cu_2p5g
 
 define Device/tianyi_tyfza1_2p5g
   DEVICE_VENDOR := Tianyi

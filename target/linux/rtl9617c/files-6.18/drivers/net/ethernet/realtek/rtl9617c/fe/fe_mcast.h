@@ -113,16 +113,18 @@ struct rtl_fe_mcast_fib_cfg {
 	u8 keep_o_lspid;
 };
 
-/* One multicast group keyed by (MAC, VID), maintained from switchdev
- * PORT_MDB / HOST_MDB notifications and programmed into MCE + ARB MC FIB
- * when mcast_hw=1.
+/* One multicast group keyed by (bridge ifindex, MAC, VID), maintained from
+ * switchdev PORT_MDB / HOST_MDB notifications and programmed into MCE + ARB
+ * MC FIB when mcast_hw=1.
  */
 struct rtl_fe_mcast_group {
 	struct list_head list;
+	int br_ifindex;
 	u8 addr[ETH_ALEN];
 	u16 vid;
 	u16 mcgid;
 	bool host_member;
+	u16 non_hw_users;
 	u8 ports[RTL_FE_MCAST_MASK_BYTES];
 };
 
@@ -154,8 +156,16 @@ void rtl_fe_mcast_fib_unpack(const u32 words[RTL_FE_MCAST_FIB_WORDS],
 			     struct rtl_fe_mcast_fib_cfg *cfg);
 bool rtl_fe_mcast_is_data_mac(const u8 *mac);
 bool rtl_fe_mcast_hw_enabled(void);
-bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const u8 *addr, u16 vid,
+bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, int br_ifindex,
+			    const u8 *addr, u16 vid,
 			    u16 *hw_index, u8 *port_count);
+bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, int br_ifindex,
+			       const u8 *addr, u16 vid,
+			       u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       bool *blocked);
+int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
+			       const u8 ports[RTL_FE_MCAST_MASK_BYTES],
+			       u16 *hw_index);
 void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr);
 void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev);
 void rtl_fe_mcast_debugfs_init(struct rtl_fe *fe);

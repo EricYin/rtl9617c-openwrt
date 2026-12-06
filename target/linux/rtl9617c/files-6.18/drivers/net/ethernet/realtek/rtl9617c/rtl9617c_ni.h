@@ -74,6 +74,8 @@ u32 rtl9617c_ni_report_state(struct device *dev);
 int rtl9617c_ni_oam_configure(struct device *dev);
 int rtl9617c_ni_mib_read(struct device *dev, unsigned int port,
 			 u64 counters[RTL9617C_NI_MIB_COUNTERS]);
+int rtl9617c_ni_port_mib_stats64(struct device *dev, unsigned int port,
+				 struct rtnl_link_stats64 *stats);
 
 int rtl9617c_ni_fe_add_port(struct device *dev, struct net_device *netdev,
 			    unsigned int llid);

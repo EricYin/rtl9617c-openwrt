@@ -221,6 +221,18 @@ static netdev_features_t rtl_data_features_check(struct sk_buff *skb,
 	return features;
 }
 
+static void rtl_data_get_stats64(struct net_device *dev,
+				 struct rtnl_link_stats64 *stats)
+{
+	struct rtl_oam_port *port = netdev_priv(dev);
+
+	if (!port->llid) {
+		rtl_pon_mib_get_stats64(port->pon, dev, stats);
+		return;
+	}
+	netdev_stats_to_stats64(stats, &dev->stats);
+}
+
 const struct net_device_ops rtl_data_ops = {
 	.ndo_setup_tc = rtl_data_setup_tc,
 	.ndo_open = rtl_oam_open,
@@ -230,6 +242,7 @@ const struct net_device_ops rtl_data_ops = {
 	.ndo_features_check = rtl_data_features_check,
 	.ndo_set_mac_address = rtl_data_set_address,
 	.ndo_validate_addr = eth_validate_addr,
+	.ndo_get_stats64 = rtl_data_get_stats64,
 };
 
 

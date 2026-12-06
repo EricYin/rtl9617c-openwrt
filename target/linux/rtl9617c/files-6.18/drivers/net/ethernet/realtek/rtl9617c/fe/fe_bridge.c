@@ -2,7 +2,11 @@
 #include <linux/etherdevice.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/module.h>
+#include <net/ipv6.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_bridge.h>
 #include <linux/ppp_defs.h>
@@ -17,6 +21,7 @@
 
 #include "fe_priv.h"
 #include "fe_mcast.h"
+#include "fe_mcast_l3.h"
 #include "rtl9617c_itu.h"
 
 #define FE_BRIDGE_PENDING	256
@@ -163,6 +168,30 @@ static int rtl_fe_bridge_frame(struct sk_buff *skb,
 	}
 
 	frame->protocol = ntohs(protocol);
+	if (is_multicast_ether_addr(frame->destination)) {
+		if (protocol == htons(ETH_P_IP)) {
+			struct iphdr iphdr_buf;
+			const struct iphdr *iph;
+
+			iph = skb_header_pointer(skb, offset,
+						 sizeof(iphdr_buf),
+						 &iphdr_buf);
+			if (!iph || iph->protocol == IPPROTO_IGMP ||
+			    ipv4_is_local_multicast(iph->daddr))
+				return -EINVAL;
+		} else if (protocol == htons(ETH_P_IPV6)) {
+			struct ipv6hdr ip6hdr_buf;
+			const struct ipv6hdr *ip6h;
+
+			ip6h = skb_header_pointer(skb, offset,
+						  sizeof(ip6hdr_buf),
+						  &ip6hdr_buf);
+			if (!ip6h || ip6h->nexthdr == IPPROTO_HOPOPTS ||
+			    ipv6_addr_scope(&ip6h->daddr) <=
+			    IPV6_ADDR_SCOPE_LINKLOCAL)
+				return -EINVAL;
+		}
+	}
 	if (protocol == htons(ETH_P_PPP_SES)) {
 		u8 hdr[8];
 		const u8 *pppoe;
@@ -449,8 +478,9 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 
 		if (rtl_fe_bridge_host_joined(brdev, in->destination))
 			return -EOPNOTSUPP;
-		if (!rtl_fe_mcast_lookup_hw(fe, in->destination, packet->vid,
-					    &mcast_hw_index, &mcast_ports))
+		if (!rtl_fe_mcast_lookup_hw(fe, packet->bridge, in->destination,
+					    packet->vid, &mcast_hw_index,
+					    &mcast_ports))
 			return -ENOENT;
 		if (fe->itu_netdev && data.output->netdev == fe->itu_netdev)
 			return -EOPNOTSUPP;
@@ -563,7 +593,8 @@ static void rtl_fe_bridge_age(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 					  flow->ethernet_source, flow->destination,
 					  flow->bridge_vid, flow->mcast) ||
 	    (flow->mcast && (rtl_fe_bridge_host_joined(brdev, flow->destination) ||
-			     !rtl_fe_mcast_lookup_hw(fe, flow->destination,
+			     !rtl_fe_mcast_lookup_hw(fe, flow->bridge_index,
+						     flow->destination,
 						     flow->bridge_vid, &cur_hw,
 						     &mcast_ports) ||
 			     cur_hw != flow->mcast_hw_index))) {
@@ -694,6 +725,7 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 		if (blocking)
 			rtl_fe_mcast_mdb_event(bridge->fe, event, ptr);
 		rtl_fe_bridge_invalidate(bridge, true);
+		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
 		break;
 	case SWITCHDEV_PORT_ATTR_SET: {
 		const struct switchdev_notifier_port_attr_info *info = ptr;
@@ -705,6 +737,7 @@ static int rtl_fe_bridge_switchdev(struct rtl_fe_bridge *bridge,
 			dev_dbg(bridge->fe->dev,
 				"mcast: PORT_MROUTER attribute not offloaded\n");
 		rtl_fe_bridge_invalidate(bridge, true);
+		rtl_fe_mcast_l3_invalidate(bridge->fe, false);
 		break;
 	}
 	}

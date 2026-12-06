@@ -71,6 +71,11 @@ struct taurus_wdt {
 #define TAURUS_WD_RESET_ALL_BLOCKS	BIT(6)
 #define TAURUS_WD_RESET_REMAP		BIT(7)
 #define TAURUS_WD_RESET_EXT_RESET	BIT(8)
+#define TAURUS_WD_RESET_BITS		(TAURUS_WD_RESET_SUBSYS_ENABLE | \
+					 TAURUS_WD_RESET_PCIE | \
+					 TAURUS_WD_RESET_ALL_BLOCKS | \
+					 TAURUS_WD_RESET_REMAP | \
+					 TAURUS_WD_RESET_EXT_RESET)
 
 static inline u32 taurus_wdt_readreg(struct taurus_wdt *wdt, u32 offset)
 {
@@ -80,7 +85,19 @@ static inline u32 taurus_wdt_readreg(struct taurus_wdt *wdt, u32 offset)
 static inline void taurus_wdt_writereg(struct taurus_wdt *wdt, u32 offset,
 				       u32 val)
 {
-	writel_relaxed(val, wdt->regs + offset);
+	writel(val, wdt->regs + offset);
+}
+
+static void taurus_wdt_enable_reset_routing(struct taurus_wdt *wdt)
+{
+	u32 val;
+
+	if (!wdt->rst || !wdt->rst_reg)
+		return;
+
+	val = readl(wdt->rst_reg);
+	val |= TAURUS_WD_RESET_BITS;
+	writel(val, wdt->rst_reg);
 }
 
 static int taurus_wdt_stop(struct watchdog_device *wdd)
@@ -120,19 +137,28 @@ static int taurus_wdt_start(struct watchdog_device *wdd)
 	struct taurus_wdt *wdt = watchdog_get_drvdata(wdd);
 	unsigned long flags;
 	unsigned int data = 0;
-	unsigned short count;
+	u32 count, ctrl;
 	unsigned int clock_rate, delay_cycle;
 
-	count = high_resolution ? wdd->timeout * 1000 : wdd->timeout;
+	count = high_resolution ? wdd->timeout * 1000U : wdd->timeout;
 	clock_rate = wdt->clk_rate;
 
 	spin_lock_irqsave(&wdt->io_lock, flags);
 
+	/* Stop counter before updating prescaler/divider/load registers. */
+	ctrl = taurus_wdt_readreg(wdt, TAURUS_WDT_CTRL);
+	if (ctrl & TAURUS_WDT_CTRL_WDTEN) {
+		ctrl &= ~TAURUS_WDT_CTRL_WDTEN;
+		taurus_wdt_writereg(wdt, TAURUS_WDT_CTRL, ctrl);
+	}
+
+	taurus_wdt_enable_reset_routing(wdt);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_PS, wdt->prescaler);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_DIV, wdt->ps_div);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_LD, count);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_LOADE,
 			    TAURUS_WDT_LOADE_WDT | TAURUS_WDT_LOADE_PRE);
+	taurus_wdt_writereg(wdt, TAURUS_WDT_INT_0, TAURUS_WDT_INT_WDTI);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_IE_0, TAURUS_WDT_IE_WDTE);
 
 	if (wdt->rst)
@@ -181,7 +207,10 @@ static int taurus_wdt_settimeout(struct watchdog_device *wdd, unsigned int new_t
 {
 	wdd->timeout = new_time;
 
-	return taurus_wdt_start(wdd);
+	if (watchdog_active(wdd) || watchdog_hw_running(wdd))
+		return taurus_wdt_start(wdd);
+
+	return 0;
 }
 
 static unsigned int taurus_wdt_gettimeleft(struct watchdog_device *wdd)
@@ -204,15 +233,27 @@ static irqreturn_t taurus_wdt_irq_handler(int irq, void *dev_id)
 	struct platform_device *pdev = dev_id;
 	struct taurus_wdt *wdt = platform_get_drvdata(pdev);
 	unsigned long flags;
+	u32 status;
 
 	spin_lock_irqsave(&wdt->io_lock, flags);
+
+	status = taurus_wdt_readreg(wdt, TAURUS_WDT_INT_0);
+	if (!(status & TAURUS_WDT_INT_WDTI)) {
+		spin_unlock_irqrestore(&wdt->io_lock, flags);
+		return IRQ_NONE;
+	}
 
 	taurus_wdt_writereg(wdt, TAURUS_WDT_INT_0, TAURUS_WDT_INT_WDTI);
 	taurus_wdt_writereg(wdt, TAURUS_WDT_IE_0, 0);
 
 	spin_unlock_irqrestore(&wdt->io_lock, flags);
 
-	dev_info(&pdev->dev, "watchdog timed out, internal reset not enabled\n");
+	if (wdt->rst)
+		dev_emerg(&pdev->dev,
+			  "watchdog timed out, waiting for hardware reset\n");
+	else
+		dev_info(&pdev->dev,
+			 "watchdog timed out, internal reset not enabled\n");
 
 	return IRQ_HANDLED;
 }
@@ -274,8 +315,6 @@ static int taurus_wdt_probe(struct platform_device *pdev)
 	wdt->rst = of_property_read_bool(pdev->dev.of_node, "reset-on-timeout");
 
 	if (wdt->rst) {
-		u32 val;
-
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 		if (!res)
 			return -EINVAL;
@@ -284,11 +323,7 @@ static int taurus_wdt_probe(struct platform_device *pdev)
 		if (!wdt->rst_reg)
 			return -ENOMEM;
 
-		val = readl(wdt->rst_reg);
-		val |= TAURUS_WD_RESET_SUBSYS_ENABLE | TAURUS_WD_RESET_ALL_BLOCKS |
-		       TAURUS_WD_RESET_REMAP | TAURUS_WD_RESET_EXT_RESET |
-		       TAURUS_WD_RESET_PCIE;
-		writel_relaxed(val, wdt->rst_reg);
+		taurus_wdt_enable_reset_routing(wdt);
 	}
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
@@ -299,7 +334,7 @@ static int taurus_wdt_probe(struct platform_device *pdev)
 		if (!tmp_reg)
 			return -ENOMEM;
 
-		writel_relaxed(0x1, tmp_reg);
+		writel(0x1, tmp_reg);
 		devm_iounmap(&pdev->dev, tmp_reg);
 	}
 
@@ -341,6 +376,11 @@ static int taurus_wdt_probe(struct platform_device *pdev)
 				ret);
 			return ret;
 		}
+	}
+
+	if (taurus_wdt_readreg(wdt, TAURUS_WDT_CTRL) & TAURUS_WDT_CTRL_WDTEN) {
+		taurus_wdt_start(wdt_device);
+		set_bit(WDOG_HW_RUNNING, &wdt_device->status);
 	}
 
 	ret = watchdog_register_device(wdt_device);

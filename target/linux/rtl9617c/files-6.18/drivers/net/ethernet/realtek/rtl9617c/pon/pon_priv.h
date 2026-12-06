@@ -20,6 +20,67 @@ static inline void rtl_pon_wr(struct rtl9617c_pon *pon, u32 reg, u32 value)
 	writel(value, pon->mac + reg);
 }
 
+/* GLOBAL_PON_CNTL (0xf4320094) bits; see realtek-taurus-reset.h. */
+#define RTL_PON_CTRL_EPON_MODE		BIT(0)
+#define RTL_PON_CTRL_PSDS_GBOX_RST_N	BIT(1)
+#define RTL_PON_CTRL_PSDS_CSR_RST_N	BIT(2)
+#define RTL_PON_CTRL_PTP_RST_N		BIT(3)
+#define RTL_PON_CTRL_PUC_RST_N		BIT(8)
+#define RTL_PON_CTRL_PDC_RST_N		BIT(9)
+
+/* GLOBAL_EPON_CNTL (0xf4320074) reset_n mask released by rtl_epon_csr_reset(). */
+#define RTL_EPON_CTRL_RST_N_MASK	(GENMASK(3, 0) | GENMASK(7, 5))
+
+/* GLOBAL_GPON_CNTL (0xf432007c) sub-block reset_n bits. */
+#define RTL_GPON_CTRL_ANI_RST_N		BIT(0)
+#define RTL_GPON_CTRL_GPON_RST_N	BIT(1)
+#define RTL_GPON_CTRL_XGTC_RST_N	BIT(2)
+
+/*
+ * Hardware reset-gate checks for pon->mac sub-blocks.
+ *
+ * The global control registers live in always-on 0x4f4320000 space, whereas
+ * each sub-block inside 0x4f5500000 raises a synchronous external abort on
+ * bus access while held in reset.
+ */
+static inline bool rtl_pon_serdes_csr_ready(struct rtl9617c_pon *pon)
+{
+	return !!(readl(pon->control) & RTL_PON_CTRL_PSDS_CSR_RST_N);
+}
+
+static inline bool rtl_pon_puc_ready(struct rtl9617c_pon *pon)
+{
+	return !!(readl(pon->control) & RTL_PON_CTRL_PUC_RST_N);
+}
+
+static inline bool rtl_pon_pdc_ready(struct rtl9617c_pon *pon)
+{
+	return !!(readl(pon->control) & RTL_PON_CTRL_PDC_RST_N);
+}
+
+static inline bool rtl_pon_epon_mac_ready(struct rtl9617c_pon *pon)
+{
+	return (readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	       (readl(pon->epon_control) & RTL_EPON_CTRL_RST_N_MASK) ==
+	       RTL_EPON_CTRL_RST_N_MASK;
+}
+
+static inline bool rtl_pon_gpon_mac_ready(struct rtl9617c_pon *pon)
+{
+	return !(readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	       (readl(pon->gpon_control) &
+		(RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_GPON_RST_N)) ==
+	       (RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_GPON_RST_N);
+}
+
+static inline bool rtl_pon_xgtc_mac_ready(struct rtl9617c_pon *pon)
+{
+	return !(readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	       (readl(pon->gpon_control) &
+		(RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_XGTC_RST_N)) ==
+	       (RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_XGTC_RST_N);
+}
+
 /* PUC register map: one definition, shared by the EPON scheduler and the
  * ITU carrier/queue programming. */
 #define PVT_ACCESS 0x8000
@@ -68,6 +129,10 @@ void rtl_omci_prefix(unsigned char prefix[16], unsigned int wire_length,
 		     unsigned char priority);
 int rtl_omci_mic(struct rtl9617c_pon *pon, u8 direction, const u8 *data,
 		 unsigned int bytes, u8 mic[4]);
+void rtl_pon_mib_init(struct rtl9617c_pon *pon);
+void rtl_pon_mib_stop(struct rtl9617c_pon *pon);
+void rtl_pon_mib_get_stats64(struct rtl9617c_pon *pon, struct net_device *dev,
+			     struct rtnl_link_stats64 *stats);
 
 /*
  * Register window map. Each name is "<window>_<offset>": the offset is

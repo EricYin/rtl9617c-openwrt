@@ -89,6 +89,7 @@ static int pon_state_show(struct seq_file *m, void *unused)
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	mutex_lock(&pon->lock);
 	oam = READ_ONCE(pon->oam_endpoint.netdev);
 	if (oam) {
 		carrier = netif_carrier_ok(oam);
@@ -120,6 +121,7 @@ static int pon_state_show(struct seq_file *m, void *unused)
 		seq_printf(m, "llids=%u\n", pon->llid_count);
 	else
 		seq_puts(m, "llids=n/a\n");
+	mutex_unlock(&pon->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pon_state);
@@ -136,7 +138,7 @@ static int pon_puc_show(struct seq_file *m, void *unused)
 	struct rtl9617c_pon *pon = pon_debug_pon();
 
 	pon_debug_dump(m, rtl_pon_puc_state);
-	if (pon && !rtl_pon_mode_is_epon(pon->mode)) {
+	if (pon && !rtl_pon_mode_is_epon(READ_ONCE(pon->mode))) {
 		/*
 		 * GPON/XG-PON use one flat queue space; the EPON slots 0..7 are
 		 * the OMCC T-CONT carriers here too, everything above is GEM.
@@ -155,10 +157,13 @@ static int pon_mpcp_show(struct seq_file *m, void *unused)
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	mutex_lock(&pon->lock);
 	if (!rtl_pon_mode_is_epon(pon->mode)) {
 		pon_debug_na(m, pon, "mpcp");
+		mutex_unlock(&pon->lock);
 		return 0;
 	}
+	mutex_unlock(&pon->lock);
 	pon_debug_dump(m, rtl_pon_mpcp_state);
 	pon_debug_dump(m, rtl_pon_llid_table);
 	return 0;
@@ -174,17 +179,24 @@ static int pon_ploam_show(struct seq_file *m, void *unused)
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	mutex_lock(&pon->lock);
 	if (rtl_pon_mode_is_epon(pon->mode)) {
 		pon_debug_na(m, pon, "ploam");
+		mutex_unlock(&pon->lock);
 		return 0;
 	}
+	mutex_unlock(&pon->lock);
 	pon_debug_dump(m, rtl_pon_itu_state);
-	seq_printf(m, "ploam_rx=%llu ploam_tx=%llu ploam_mic_errors=%llu\n",
-		   pon->ploam_rx, pon->ploam_tx, pon->ploam_mic_errors);
-	seq_printf(m, "ploam_identity_configured=%u omcc_ready=%u\n",
-		   pon->mode == RTL_PON_GPON ? pon->gpon_identity_configured :
-		   pon->xgpon_identity_configured,
-		   pon->mode == RTL_PON_GPON ? pon->gpon_omcc_ready : pon->xgpon_omcc_ready);
+	mutex_lock(&pon->lock);
+	if (!rtl_pon_mode_is_epon(pon->mode)) {
+		seq_printf(m, "ploam_rx=%llu ploam_tx=%llu ploam_mic_errors=%llu\n",
+			   pon->ploam_rx, pon->ploam_tx, pon->ploam_mic_errors);
+		seq_printf(m, "ploam_identity_configured=%u omcc_ready=%u\n",
+			   pon->mode == RTL_PON_GPON ? pon->gpon_identity_configured :
+			   pon->xgpon_identity_configured,
+			   pon->mode == RTL_PON_GPON ? pon->gpon_omcc_ready : pon->xgpon_omcc_ready);
+	}
+	mutex_unlock(&pon->lock);
 	if (pon_event_last(PON_EV_PLOAM_RX, &ev))
 		seq_printf(m, "last_rx type=%u seq=%u len=%u t_ms=%llu\n",
 			   ev.a, ev.b, ev.c, div_u64(ev.ns, NSEC_PER_MSEC));
@@ -198,19 +210,35 @@ DEFINE_SHOW_ATTRIBUTE(pon_ploam);
 static int pon_itu_paths_show(struct seq_file *m, void *unused)
 {
 	struct rtl9617c_pon *pon = pon_debug_pon();
+	u32 valid[4];
+	bool puc_ready;
 
 	if (!pon) {
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	mutex_lock(&pon->lock);
 	if (rtl_pon_mode_is_epon(pon->mode)) {
 		pon_debug_na(m, pon, "itu_paths");
+		mutex_unlock(&pon->lock);
 		return 0;
 	}
+	mutex_unlock(&pon->lock);
 	pon_debug_dump(m, rtl_pon_itu_paths_state);
-	seq_printf(m, "queue_map_81bc=%08x/%08x/%08x/%08x/\n",
-		   readl(pon->mac + VALID_VOQ0), readl(pon->mac + RTL_PUC_81B8),
-		   readl(pon->mac + RTL_PUC_81B4), readl(pon->mac + RTL_PUC_81B0));
+	mutex_lock(&pon->lock);
+	puc_ready = rtl_pon_puc_ready(pon);
+	if (puc_ready) {
+		valid[0] = readl(pon->mac + VALID_VOQ0);
+		valid[1] = readl(pon->mac + RTL_PUC_81B8);
+		valid[2] = readl(pon->mac + RTL_PUC_81B4);
+		valid[3] = readl(pon->mac + RTL_PUC_81B0);
+	}
+	mutex_unlock(&pon->lock);
+	if (puc_ready)
+		seq_printf(m, "queue_map_81bc=%08x/%08x/%08x/%08x/\n",
+			   valid[0], valid[1], valid[2], valid[3]);
+	else
+		seq_puts(m, "queue_map_81bc=n/a (puc in reset)\n");
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pon_itu_paths);
@@ -218,14 +246,29 @@ DEFINE_SHOW_ATTRIBUTE(pon_itu_paths);
 static int pon_xgpon_show(struct seq_file *m, void *unused)
 {
 	struct rtl9617c_pon *pon = pon_debug_pon();
+	u32 xgtc_ctrl = 0, actp = 0;
+	bool xgtc_ready;
 
 	if (!pon) {
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	mutex_lock(&pon->lock);
 	if (pon->mode != RTL_PON_XGPON && pon->mode != RTL_PON_XGSPON) {
 		pon_debug_na(m, pon, "xgpon");
+		mutex_unlock(&pon->lock);
 		return 0;
+	}
+	/*
+	 * RTL_GPON_6174/6138 belong to the GPON MAC block (0x6000..0x7fff),
+	 * which is held in reset (GLOBAL_GPON_CNTL BIT(1) == 0) in XGPON and
+	 * XGS-PON modes. Never touch them here; read XGTC status only when
+	 * XGTC is out of reset.
+	 */
+	xgtc_ready = rtl_pon_xgtc_mac_ready(pon);
+	if (xgtc_ready) {
+		xgtc_ctrl = readl(pon->mac + RTL_XGTC_4004);
+		actp = readl(pon->mac + RTL_XGTC_4D30);
 	}
 	seq_printf(m,
 		   "profile=%u burst_polarity=%u recovery_phase=%u restore_pending=%u watchdog=%u rogue_pending=%u\n",
@@ -241,9 +284,13 @@ static int pon_xgpon_show(struct seq_file *m, void *unused)
 	seq_printf(m, "key_ready=%u key_state=%u active_key=%u key_reports=%llu deactivations=%llu\n",
 		   pon->xgpon_key_ready, pon->xgpon_key_state, pon->xgpon_active_key + 1,
 		   pon->xgpon_key_reports, pon->xgpon_deactivations);
-	seq_printf(m, "gem_upstream_en=%08x gem_downstream_en=%08x alloc_valid=%08x\n",
-		   readl(pon->mac + RTL_GPON_6174), readl(pon->mac + RTL_GPON_6138),
-		   pon->itu_alloc_valid);
+	seq_printf(m, "alloc_valid=%08x xgtc_ready=%u",
+		   pon->itu_alloc_valid, xgtc_ready);
+	if (xgtc_ready)
+		seq_printf(m, " xgtc_ctrl=%08x actp=%08x\n", xgtc_ctrl, actp);
+	else
+		seq_puts(m, "\n");
+	mutex_unlock(&pon->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pon_xgpon);
@@ -326,17 +373,19 @@ DEFINE_SHOW_ATTRIBUTE(pon_omci);
 static int pon_optical_show(struct seq_file *m, void *unused)
 {
 	struct rtl9617c_pon *pon = pon_debug_pon();
+	u32 control, status;
 
 	if (!pon) {
 		seq_puts(m, "device gone\n");
 		return 0;
 	}
+	/* optical_control/optical_status live in always-on 0x4f4320000 space. */
+	control = readl(pon->optical_control);
+	status = readl(pon->optical_status);
 	seq_printf(m, "mode=%s control=%08x status=%08x rx_los=%u module_absent=%u tx_signal_detect=%u tx_fault=%u tx_disabled=%u\n",
-		   rtl_pon_mode_name(pon->mode), readl(pon->optical_control),
-		   readl(pon->optical_status), !!(readl(pon->optical_status) & BIT(3)),
-		   !!(readl(pon->optical_status) & BIT(2)),
-		   !!(readl(pon->optical_status) & BIT(1)),
-		   !!(readl(pon->optical_status) & BIT(0)),
+		   rtl_pon_mode_name(READ_ONCE(pon->mode)), control, status,
+		   !!(status & BIT(3)), !!(status & BIT(2)),
+		   !!(status & BIT(1)), !!(status & BIT(0)),
 		   gpiod_get_value_cansleep(pon->tx_disable));
 	/*
 	 * Calibration state and the module's own diagnostics are the BOSA

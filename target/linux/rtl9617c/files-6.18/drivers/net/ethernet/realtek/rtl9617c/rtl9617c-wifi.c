@@ -189,10 +189,7 @@ static int wifi_add(struct net_device *netdev)
 	};
 	ret = wifi_hook(port);
 	if (ret) {
-		if (rtl9617c_ni_wifi_detach(wifi_ni, port->id)) {
-			list_add_tail(&port->list, &wifi_ports);
-			return ret;
-		}
+		rtl9617c_ni_wifi_detach(wifi_ni, port->id);
 		rtl9617c_ni_fe_remove_port(wifi_ni, netdev);
 		kvfree(port);
 		return ret;
@@ -211,12 +208,9 @@ static void wifi_del(struct rtl_wifi_port *port)
 		port->hooked = false;
 	}
 	ret = rtl9617c_ni_wifi_detach(wifi_ni, port->id);
-	if (ret) {
-		netdev_err(port->endpoint.netdev,
-			   "NI queue drain failed: %d; interface ID%u retained\n",
-			   ret, port->id);
-		return;
-	}
+	if (ret)
+		netdev_warn(port->endpoint.netdev,
+			    "NI Wi-Fi detach reported %d, port released\n", ret);
 #ifdef CONFIG_RFS_ACCEL
 	rcu_assign_pointer(port->endpoint.netdev->_rx->rtl9617c_wifi_rps, NULL);
 #endif

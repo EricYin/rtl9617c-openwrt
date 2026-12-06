@@ -116,6 +116,20 @@ define Device/tianyi_tyfza1_2p5g_asic
 endef
 TARGET_DEVICES += tianyi_tyfza1_2p5g_asic
 
+define Device/tianyi_tyfza1_4ge_asic
+  DEVICE_VENDOR := Tianyi
+  DEVICE_MODEL := TYFZA1
+  DEVICE_VARIANT := 4GE ASIC
+  SUPPORTED_DEVICES += tianyi,tyfza1-4ge-asic
+  DEVICE_DTS := rtl9617c-tianyi-tyfza1-4ge-asic
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
+	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
+	kmod-rtl9617c-wfo \
+	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
+	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
+endef
+TARGET_DEVICES += tianyi_tyfza1_4ge_asic
+
 define Device/youhua_pt1570_r10_4ge
   DEVICE_VENDOR := Youhua
   DEVICE_MODEL := PT1570-R10

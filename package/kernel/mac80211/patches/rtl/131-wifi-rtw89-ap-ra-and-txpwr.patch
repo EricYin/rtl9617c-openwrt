@@ -1,25 +1,55 @@
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
-@@ -500,6 +500,18 @@ static void __rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev,
- 		return;
+@@ -488,18 +488,37 @@ static void rtw89_chan_create(struct rtw
+ 	rtw89_chan_create(chan, center_chan, channel->hw_value, band, bandwidth);
+ }
  
- 	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++static void rtw89_chip_set_txpwr(struct rtw89_dev *rtwdev,
++				 const struct rtw89_chan *chan,
++				 enum rtw89_phy_idx phy_idx)
++{
++	const struct rtw89_chip_info *chip = rtwdev->chip;
++
++	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
 +
 +	/* On AP-FW eFEM boards (e.g. RFE 51/53/54), Linux regulatory/user
 +	 * TX power caps are already applied to the by-rate table; vendor
 +	 * limit/RU-limit tables cap 2T 160 MHz well below board targets.
 +	 */
-+	if (rtw89_is_ap_fw(rtwdev) && rtwdev->chip->chip_gen == RTW89_CHIP_AX &&
-+	    rtwdev->efuse.rfe_type >= 51) {
++	if (rtw89_ap_fw_use_byr_txpwr(rtwdev)) {
 +		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, 0xd208,
 +					     0x00300000, 0);
 +		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, 0xd21c,
 +					     0x00040000, 0);
 +	}
++}
++
+ static void __rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev,
+ 					const struct rtw89_chan *chan,
+ 					enum rtw89_phy_idx phy_idx)
+ {
+-	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	bool entity_active;
+ 
+ 	entity_active = rtw89_get_entity_state(rtwdev, phy_idx);
+ 	if (!entity_active)
+ 		return;
+ 
+-	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++	rtw89_chip_set_txpwr(rtwdev, chan, phy_idx);
  }
  
  void rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev)
-@@ -6464,6 +6476,8 @@ static int rtw89_core_set_supported_band(struct rtw89_dev *rtwdev)
+@@ -615,7 +634,7 @@ static void __rtw89_set_channel(struct r
+ 
+ 	chip->ops->set_channel(rtwdev, chan, mac_idx, phy_idx);
+ 
+-	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++	rtw89_chip_set_txpwr(rtwdev, chan, phy_idx);
+ 
+ 	rtw89_chip_set_channel_done(rtwdev, &bak, chan, mac_idx, phy_idx);
+ 
+@@ -6464,6 +6483,8 @@ static int rtw89_core_set_supported_band(struct rtw89_dev *rtwdev)
  		hw->wiphy->bands[NL80211_BAND_6GHZ] = sband;
  	}
  
@@ -27,6 +57,23 @@
 +
  	return 0;
  }
+ 
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -8119,6 +8119,13 @@ static inline bool rtw89_is_ap_fw(struct
+ 	return rtwdev->variant && rtwdev->variant->ap_fw;
+ }
+ 
++static inline bool rtw89_ap_fw_use_byr_txpwr(struct rtw89_dev *rtwdev)
++{
++	return rtw89_is_ap_fw(rtwdev) &&
++	       rtwdev->chip->chip_gen == RTW89_CHIP_AX &&
++	       rtwdev->efuse.rfe_type >= 51;
++}
++
+ static inline bool rtw89_is_rtl885xb(struct rtw89_dev *rtwdev)
+ {
+ 	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
  
 --- a/drivers/net/wireless/realtek/rtw89/fw.c
 +++ b/drivers/net/wireless/realtek/rtw89/fw.c
@@ -245,7 +292,7 @@
  	ieee80211_iterate_stations_atomic(rtwdev->hw,
  					  rtw89_phy_ra_update_sta_iter,
  					  rtwdev);
-@@ -2574,14 +2644,104 @@ s8 rtw89_phy_read_txpwr_byrate(struct rtw89_dev *rtwdev, u8 band, u8 bw,
+@@ -2574,14 +2644,101 @@ s8 rtw89_phy_read_txpwr_byrate(struct rtw89_dev *rtwdev, u8 band, u8 bw,
  {
  	struct rtw89_txpwr_byrate *byr_head;
  	s8 *byr;
@@ -258,9 +305,7 @@
  	byr = rtw89_phy_raw_byr_seek(rtwdev, byr_head, rate_desc);
 +	val = rtw89_phy_txpwr_rf_to_mac(rtwdev, *byr);
 +
-+	if (rate_desc->rs != RTW89_RS_OFFSET && rtw89_is_ap_fw(rtwdev) &&
-+	    rtwdev->chip->chip_gen == RTW89_CHIP_AX &&
-+	    rtwdev->efuse.rfe_type >= 51)
++	if (rate_desc->rs != RTW89_RS_OFFSET && rtw89_ap_fw_use_byr_txpwr(rtwdev))
 +		val = min_t(s8, val, rtw89_phy_get_user_txpwr_limit(rtwdev));
 +
 +	return val;
@@ -275,8 +320,7 @@
 +	s8 max_rf = 0;
 +	int i, j, k, max_dbm;
 +
-+	if (!rtw89_is_ap_fw(rtwdev) || chip->chip_gen != RTW89_CHIP_AX ||
-+	    rtwdev->efuse.rfe_type < 51)
++	if (!rtw89_ap_fw_use_byr_txpwr(rtwdev))
 +		return 0;
 +
 +	switch (nl_band) {
@@ -351,7 +395,7 @@
  }
  
  static u8 rtw89_channel_6g_to_idx(struct rtw89_dev *rtwdev, u8 channel_6g)
-@@ -3402,7 +3562,8 @@ static void __rtw89_phy_c2h_ra_rpt_iter(struct rtw89_sta_link *rtwsta_link,
+@@ -3402,7 +3559,8 @@ static void __rtw89_phy_c2h_ra_rpt_iter(struct rtw89_sta_link *rtwsta_link,
  		ra_report->txrate.nss  = format_v1 ?
  			u8_get_bits(rate, RTW89_RA_RATE_MASK_NSS_V1) + 1 :
  			u8_get_bits(rate, RTW89_RA_RATE_MASK_NSS) + 1;

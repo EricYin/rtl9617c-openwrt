@@ -1,21 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Youhua PT1570-R10 (4GE, rtw89). Derived from the shared rtk-taurus.dtsi
-// platform (same as tianyi,tyfza1-2p5g and youhua,pt1570-h10-cu-2p5g).
-//
-// Board-specific facts verified on real hardware:
-//  - 4x GbE internal PHY ports (lan1..lan4), WAN is PON (pon0).
-//  - WiFi: RTL8852CE 5G on pcie0, RTL8192XBE 2.4G on pcie1. Both cards
-//    need PERST# deassert (bank3 pin5/6) or PCIe stays in POLL_COMPLIANCE.
-//  - 2.4G has NO external FEM -> use iFEM rfe-type 50 (not the eFEM RFE54
-//    tables used by tyfza1: wrong TX swing/gain and PA GPIO routing).
-//    5G keeps RFE54. See patch 133: re-apply TX power at AP start.
-//  - SoC thermal sensor needs deviation 0xffffd120; the old 0xfffcd120
-//    value caused a critical-trip shutdown right after boot.
-//  - Front-panel LEDs/keys use gpio_bank0 (verified on 4GE R10).
-//  - USB VBUS is driven by gpio_bank3 pin4 (usb-vbus-gpios).
-//  - Factory calibration cells @0x2000/@0x3000 carry TYFC0003 magic.
-//  - LAN netdev names (lan1..lan4) are reversed vs MAC port order so they
-//    match the panel silkscreen; verified on-device (lan1 was jack 4).
 
 /dts-v1/;
 
@@ -60,15 +43,27 @@
 			reg = <0 0x0eeff000 0 0x1000>;
 			no-map;
 		};
+		ramoops@ff80000 {
+			compatible = "ramoops";
+			reg = <0 0x0ff80000 0 0x40000>;
+			record-size = <0x10000>;
+			console-size = <0x10000>;
+			pmsg-size = <0x10000>;
+		};
 		tz@ffc0000 {
 			reg = <0 0x0ffc0000 0 0x40000>;
 		};
+		pe-atu-shadow@fc00000 {
+			reg = <0 0x0fc00000 0 0x00010000>,
+			      <0 0x10000000 0 0x00100000>,
+			      <0 0x11000000 0 0x00100000>,
+			      <0 0x12000000 0 0x00100000>,
+			      <0 0x13000000 0 0x00100000>,
+			      <0 0x1fc00000 0 0x00010000>;
+			no-map;
+		};
 	};
 
-	/* 2026-12-03: 灯/按键 GPIO 换成网友实机验证的 4GE R10 定义
-	 * (gpio_bank0 全组)，替换原先误抄自 2.5G/H10 的 bank2/4 引脚。
-	 * trigger 仍由 99-pt1570-r10-leds 首启脚本绑定。
-	 */
 	leds {
 		compatible = "gpio-leds";
 
@@ -191,14 +186,6 @@
 	status = "okay";
 
 	ethernet-ports {
-		/* 4x GbE internal PHY. Hardware MAC port order is REVERSED vs panel silk:
-		 * port0(phy1)=LAN4 (rightmost) .. port3(phy4)=LAN1 (verified on-device:
-		 * lan1 was jack 4). PHY wiring is fixed -- do NOT swap phy-handles (that
-		 * breaks the data path: link up but rx_packets=0). Fix at the naming layer
-		 * instead: label + base_mac reversed so netdev lan1..lan4 match panel
-		 * jacks 1..4. rtl_ni_port_create() uses the DTS label as netdev name.
-		 * LED_EPHY0..3 already follow panel jacks 1..4.
-		 */
 		port@0 {
 			reg = <0>;
 			label = "lan4";
@@ -235,9 +222,6 @@
 };
 
 &pcie0 {
-	/* CRITICAL: WiFi 5G card PERST# — without this the card stays in reset,
-	 * PCIe link stays in LTSSM POLL_COMPLIANCE and no [10ec:c852] is enumerated
-	 * (iw dev empty). Upstream tyfza1 DTS + H10-CU both use bank3 pin5/6. */
 	reset-gpios = <&gpio_bank3 5 GPIO_ACTIVE_LOW>;
 	irq-affinity = <1>;
 	status = "okay";
@@ -248,8 +232,6 @@
 		compatible = "pci10ec,c852";
 		reg = <0x0000 0 0 0 0>;
 		realtek,ap-firmware;
-		/* Upstream 6d3f9b8b70b4 folded patch 113 into 111 and keys the
-		 * XTAL SI preserve on this DT property. */
 		realtek,preserve-xtal-si-ctrl;
 		realtek,rfe-type = <54>;
 		ieee80211-freq-limit = <5150000 5900000>;
@@ -259,7 +241,6 @@
 };
 
 &pcie1 {
-	/* CRITICAL: WiFi 2.4G card PERST# — see pcie0 comment. bank3 pin6. */
 	reset-gpios = <&gpio_bank3 6 GPIO_ACTIVE_LOW>;
 	irq-affinity = <2>;
 	status = "okay";
@@ -269,9 +250,6 @@
 	wifi2g: wifi@0,0 {
 		compatible = "pci10ec,0192";
 		reg = <0x0000 0 0 0 0>;
-		/* R10 2.4G has no external FEM: iFEM rfe 50, not tyfza1's RFE54 */
-		/* Upstream 6d3f9b8b70b4 folded patch 123 into 121 and keys the
-		 * crystal-trim preserve on this DT property. */
 		realtek,preserve-xtal-trim;
 		realtek,rfe-type = <50>;
 		nvmem-cells = <&wifi_cal_radio1>;
@@ -391,9 +369,6 @@
 	};
 };
 
-/* SoC TMS sensor reads 12C low per factory xtemp calibration; report raw + 12C.
- * 0xfffcd120 = -208.6C -> critical trip right after boot (upstream 43c48a4c16).
- * 0xffffd120 = -12.0C  -> correct. NEVER revert this. */
 &cpu_thermal {
 	deviation = <0xffffd120>;
 };
@@ -412,8 +387,6 @@
 	status = "okay";
 };
 
-/* 4GE R10 面板 USB 灯 trigger-sources=&usb_port1 需要此 port label
- * （来自网友实机验证的 pt1570-r10 DTS；缺此节点 dtc 报 phandle_references） */
 &usb_hsphy {
 	status = "okay";
 };

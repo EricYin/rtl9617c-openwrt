@@ -30,11 +30,6 @@ tianyi,tyfza1-2p5g)
 	;;
 youhua,pt1570-r10-4ge)
     ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
-    # R10 is 4GE: all four LAN jacks are internal PHY (LED_EPHY0..3).
-    # LED_EPHY numbering follows MAC port order, which is the REVERSE of the
-    # panel silkscreen (MAC port0 = jack4 ... port3 = jack1). LAN netdev
-    # labels are reversed to match the panel, so the LED binding must be
-    # reversed too: lan1 -> EPHY3 ... lan4 -> EPHY0 (verified on hardware).
     ucidef_set_led_netdev "lan1" "LAN1" "LED_EPHY3" "lan1"
     ucidef_set_led_netdev "lan2" "LAN2" "LED_EPHY2" "lan2"
     ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY1" "lan3"

@@ -11,12 +11,14 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/mdio.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mii.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/phy.h>
+#include <linux/regmap.h>
 #include <linux/unaligned.h>
 
 #include "rtl9617c_gphy_patches.h"
@@ -321,8 +323,13 @@ static int rtl9617c_load_efuse_once(struct phy_device *phydev)
 
 static bool rtl9617c_is_rev_a(void)
 {
+	struct regmap *glb;
 	void __iomem *jtag;
 	u32 id = 0;
+
+	glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (!IS_ERR(glb) && regmap_read(glb, 0, &id) == 0)
+		return ((id >> 28) & 0xfU) == 0U;
 
 	jtag = ioremap(RTL9617C_GLOBAL_JTAG_ID_PHYS, 4);
 	if (!jtag)

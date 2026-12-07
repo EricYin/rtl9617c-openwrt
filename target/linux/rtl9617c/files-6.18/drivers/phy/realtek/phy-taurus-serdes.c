@@ -3,14 +3,19 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+
+#define TAURUS_GLOBAL_BASE		0xf4320000UL
+#define TAURUS_GLOBAL_SIZE		0x1000UL
 
 #define TAURUS_SDS_CTRL			0x00
 #define TAURUS_SDS_CTRL_HOLD		BIT(0)
@@ -106,6 +111,10 @@ enum taurus_p6_fpga_mode {
 
 struct taurus_serdes {
 	struct device *dev;
+	struct regmap *glb;
+	u32 ctrl_off;
+	u32 reset_off;
+	u32 power_off;
 	void __iomem *sds;
 	void __iomem *ctrl;
 	void __iomem *reset;
@@ -386,11 +395,28 @@ static u32 taurus_lane_pcs(u32 old, int speed)
 	       (speed == SPEED_2500 ? TAURUS_LANE_PCS_2500 : 0);
 }
 
+static void taurus_glb_rmw(struct taurus_serdes *serdes, u32 off,
+			   void __iomem *fallback, u32 mask, u32 val)
+{
+	if (serdes->glb)
+		regmap_update_bits(serdes->glb, off, mask, val);
+	else
+		taurus_sds_rmw(fallback, mask, val);
+}
+
+static void taurus_glb_write(struct taurus_serdes *serdes, u32 off,
+			     void __iomem *fallback, u32 val)
+{
+	if (serdes->glb)
+		regmap_write(serdes->glb, off, val);
+	else
+		writel(val, fallback);
+}
+
 static void taurus_lane_rate(struct taurus_serdes *serdes, int speed)
 {
 	const struct taurus_lane_reg *regs;
 	unsigned int bank, count, i;
-	u32 val;
 
 	if (speed == SPEED_2500) {
 		bank = TAURUS_LANE_ANALOG_BANK_2500;
@@ -402,22 +428,27 @@ static void taurus_lane_rate(struct taurus_serdes *serdes, int speed)
 		count = ARRAY_SIZE(taurus_lane_1000);
 	}
 
-	taurus_sds_rmw(serdes->ctrl, TAURUS_LANE_CTRL_RATE, 0);
-	val = readl(serdes->reset);
-	writel(val | TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX,
-	       serdes->reset);
+	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
+		       TAURUS_LANE_CTRL_RATE, 0);
+	taurus_glb_rmw(serdes, serdes->reset_off, serdes->reset,
+		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX,
+		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX);
 	usleep_range(10, 20);
-	writel(val & ~(TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX),
-	       serdes->reset);
+	taurus_glb_rmw(serdes, serdes->reset_off, serdes->reset,
+		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX, 0);
 	usleep_range(10, 20);
 	for (i = 0; i < count; i++)
 		taurus_sds_rmw(serdes->analog + bank + regs[i].offset,
 			       regs[i].mask, regs[i].val);
-	taurus_sds_rmw(serdes->ctrl, TAURUS_LANE_CTRL_RATE,
+	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
+		       TAURUS_LANE_CTRL_RATE,
 		       speed == SPEED_2500 ? TAURUS_LANE_CTRL_RATE_2500 :
 					     TAURUS_LANE_CTRL_RATE_1000);
-	writel(taurus_lane_pcs(readl(serdes->ctrl + TAURUS_LANE_CTRL_PCS), speed),
-	       serdes->ctrl + TAURUS_LANE_CTRL_PCS);
+	taurus_glb_rmw(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_PCS,
+		       serdes->ctrl + TAURUS_LANE_CTRL_PCS,
+		       TAURUS_LANE_PCS_RATE | TAURUS_LANE_PCS_ABILITY |
+		       TAURUS_LANE_PCS_SPEED | TAURUS_LANE_PCS_2500,
+		       taurus_lane_pcs(0, speed));
 	serdes->speed = speed;
 }
 
@@ -430,13 +461,19 @@ static int taurus_serdes_power_on(struct phy *phy)
 		return 0;
 
 	mutex_lock(&serdes->lock);
-	taurus_sds_rmw(serdes->ctrl, TAURUS_LANE_CTRL_DISABLE,
+	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
+		       TAURUS_LANE_CTRL_DISABLE | TAURUS_LANE_CTRL_ENABLE,
 		       TAURUS_LANE_CTRL_ENABLE);
-	taurus_sds_rmw(serdes->power, TAURUS_LANE_POWER_OFF,
+	taurus_glb_rmw(serdes, serdes->power_off, serdes->power,
+		       TAURUS_LANE_POWER_OFF | TAURUS_LANE_POWER_ON,
 		       TAURUS_LANE_POWER_ON);
 	writel(TAURUS_LANE_TX_IDLE, serdes->tx + TAURUS_LANE_TX_CTRL);
-	writel(TAURUS_LANE_CTRL_MISC_INIT, serdes->ctrl + TAURUS_LANE_CTRL_MISC);
-	writel(TAURUS_LANE_CTRL_PCS_INIT, serdes->ctrl + TAURUS_LANE_CTRL_PCS);
+	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_MISC,
+			 serdes->ctrl + TAURUS_LANE_CTRL_MISC,
+			 TAURUS_LANE_CTRL_MISC_INIT);
+	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_PCS,
+			 serdes->ctrl + TAURUS_LANE_CTRL_PCS,
+			 TAURUS_LANE_CTRL_PCS_INIT);
 	serdes->speed = SPEED_UNKNOWN;
 	mutex_unlock(&serdes->lock);
 	return 0;
@@ -451,8 +488,10 @@ static int taurus_serdes_power_off(struct phy *phy)
 		return 0;
 
 	mutex_lock(&serdes->lock);
-	taurus_sds_rmw(serdes->ctrl, TAURUS_LANE_CTRL_ENABLE, 0);
-	taurus_sds_rmw(serdes->power, TAURUS_LANE_POWER_ON,
+	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
+		       TAURUS_LANE_CTRL_ENABLE, 0);
+	taurus_glb_rmw(serdes, serdes->power_off, serdes->power,
+		       TAURUS_LANE_POWER_ON | TAURUS_LANE_POWER_OFF,
 		       TAURUS_LANE_POWER_OFF);
 	serdes->speed = SPEED_UNKNOWN;
 	mutex_unlock(&serdes->lock);
@@ -740,15 +779,42 @@ static int taurus_serdes_probe(struct platform_device *pdev)
 	serdes->sds = devm_platform_ioremap_resource_byname(pdev, "sds");
 	if (IS_ERR(serdes->sds))
 		return PTR_ERR(serdes->sds);
-	serdes->ctrl = taurus_serdes_map(pdev, "lane-ctrl");
-	if (IS_ERR(serdes->ctrl))
-		return PTR_ERR(serdes->ctrl);
-	serdes->reset = taurus_serdes_map(pdev, "lane-reset");
-	if (IS_ERR(serdes->reset))
-		return PTR_ERR(serdes->reset);
-	serdes->power = taurus_serdes_map(pdev, "lane-power");
-	if (IS_ERR(serdes->power))
-		return PTR_ERR(serdes->power);
+
+	{
+		struct resource *r_ctrl, *r_rst, *r_pwr;
+
+		r_ctrl = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lane-ctrl");
+		r_rst = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lane-reset");
+		r_pwr = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lane-power");
+		if (r_ctrl && r_rst && r_pwr &&
+		    r_ctrl->start >= TAURUS_GLOBAL_BASE &&
+		    r_ctrl->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE &&
+		    r_rst->start >= TAURUS_GLOBAL_BASE &&
+		    r_rst->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE &&
+		    r_pwr->start >= TAURUS_GLOBAL_BASE &&
+		    r_pwr->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE) {
+			struct regmap *glb;
+
+			glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+			if (!IS_ERR(glb)) {
+				serdes->glb = glb;
+				serdes->ctrl_off = (u32)(r_ctrl->start - TAURUS_GLOBAL_BASE);
+				serdes->reset_off = (u32)(r_rst->start - TAURUS_GLOBAL_BASE);
+				serdes->power_off = (u32)(r_pwr->start - TAURUS_GLOBAL_BASE);
+			}
+		}
+	}
+	if (!serdes->glb) {
+		serdes->ctrl = taurus_serdes_map(pdev, "lane-ctrl");
+		if (IS_ERR(serdes->ctrl))
+			return PTR_ERR(serdes->ctrl);
+		serdes->reset = taurus_serdes_map(pdev, "lane-reset");
+		if (IS_ERR(serdes->reset))
+			return PTR_ERR(serdes->reset);
+		serdes->power = taurus_serdes_map(pdev, "lane-power");
+		if (IS_ERR(serdes->power))
+			return PTR_ERR(serdes->power);
+	}
 	serdes->analog = devm_platform_ioremap_resource_byname(pdev, "lane-analog");
 	if (IS_ERR(serdes->analog))
 		return PTR_ERR(serdes->analog);

@@ -6,10 +6,12 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/reboot.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/stop_machine.h>
 #include <asm/barrier.h>
@@ -82,7 +84,12 @@ static inline void taurus_clk_sync_barrier(void)
 #define clk_mask(width)			((1U << (width)) - 1)
 
 #define to_taurus_pll_clk(_hw)		container_of(_hw, struct taurus_pll_clk, hw)
+#define to_taurus_div_clk(_hw)		container_of(_hw, struct taurus_div_clk, hw)
+#define to_taurus_mux_clk(_hw)		container_of(_hw, struct taurus_mux_clk, hw)
+#define to_taurus_gate_clk(_hw)		container_of(_hw, struct taurus_gate_clk, hw)
 #define to_taurus_cpu_daemon(_hw)	container_of(_hw, struct taurus_cpu_daemon, hw)
+
+#define TAURUS_DIV_FLAGS		(CLK_DIVIDER_ONE_BASED | CLK_DIVIDER_ALLOW_ZERO)
 
 enum {
 	TAURUS_CLK_PLL,
@@ -104,9 +111,47 @@ enum {
 };
 
 struct taurus_clk_reg {
+	struct regmap *glb;
 	void __iomem *regbase;
 	spinlock_t regs_lock;
 };
+
+static u32 taurus_clk_read(struct taurus_clk_reg *regs, u32 off)
+{
+	u32 val = 0;
+
+	if (regs->glb) {
+		regmap_read(regs->glb, off, &val);
+		return val;
+	}
+	return readl(regs->regbase + off);
+}
+
+static void taurus_clk_write(struct taurus_clk_reg *regs, u32 off, u32 val)
+{
+	if (regs->glb) {
+		regmap_write(regs->glb, off, val);
+		return;
+	}
+	writel(val, regs->regbase + off);
+}
+
+static void taurus_clk_rmw(struct taurus_clk_reg *regs, u32 off,
+			   u32 mask, u32 val)
+{
+	unsigned long flags;
+	u32 cur;
+
+	if (regs->glb) {
+		regmap_update_bits(regs->glb, off, mask, val);
+		return;
+	}
+	spin_lock_irqsave(&regs->regs_lock, flags);
+	cur = readl(regs->regbase + off);
+	cur = (cur & ~mask) | (val & mask);
+	writel(cur, regs->regbase + off);
+	spin_unlock_irqrestore(&regs->regs_lock, flags);
+}
 
 struct taurus_clk_param {
 	int type;
@@ -114,8 +159,31 @@ struct taurus_clk_param {
 };
 
 struct taurus_pll_clk {
-	void __iomem *reg;
-	spinlock_t *lock;
+	struct taurus_clk_reg *regs;
+	u32 reg;
+	struct clk_hw hw;
+};
+
+struct taurus_div_clk {
+	struct taurus_clk_reg *regs;
+	u32 reg;
+	u8 shift;
+	u8 width;
+	struct clk_hw hw;
+};
+
+struct taurus_mux_clk {
+	struct taurus_clk_reg *regs;
+	u32 reg;
+	u8 shift;
+	struct clk_hw hw;
+};
+
+struct taurus_gate_clk {
+	struct taurus_clk_reg *regs;
+	u32 reg;
+	u8 bit;
+	bool active_low;
 	struct clk_hw hw;
 };
 
@@ -136,9 +204,8 @@ struct taurus_pe_speed {
 };
 
 struct taurus_cpu_daemon {
-	void __iomem *reg;
+	struct taurus_clk_reg *regs;
 	struct mutex mlock;
-	spinlock_t *lock;
 	struct clk_hw hw;
 	struct clk *clks[TAURUS_CPUD_CLKS_NUM];
 	struct notifier_block reboot_nb;
@@ -247,14 +314,14 @@ static unsigned long taurus_pll_recalc_rate(struct clk_hw *hw,
 					    unsigned long parent_rate)
 {
 	struct taurus_pll_clk *pll_clk = to_taurus_pll_clk(hw);
-	u32 val, divn, prediv;
+	u32 raw, divn, prediv;
 	u64 result;
 
-	val = (readl(pll_clk->reg) >> TAURUS_DIVN_SHIFT) & clk_mask(TAURUS_DIVN_WIDTH);
-	divn = val + TAURUS_DIVN_BASE;
-
-	val = (readl(pll_clk->reg) >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH);
-	prediv = val + TAURUS_PREDIV_BASE;
+	raw = taurus_clk_read(pll_clk->regs, pll_clk->reg);
+	divn = ((raw >> TAURUS_DIVN_SHIFT) & clk_mask(TAURUS_DIVN_WIDTH)) +
+	       TAURUS_DIVN_BASE;
+	prediv = ((raw >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH)) +
+		 TAURUS_PREDIV_BASE;
 
 	result = (u64)parent_rate * (u64)divn;
 	do_div(result, prediv);
@@ -286,8 +353,7 @@ static int taurus_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	struct taurus_pll_clk *pll_clk = to_taurus_pll_clk(hw);
 	unsigned long mult;
-	unsigned long flags = 0;
-	u32 val, divn, prediv;
+	u32 mask, val, divn, prediv;
 	int i;
 
 	if (!parent_rate || (rate % parent_rate) != 0)
@@ -306,15 +372,12 @@ static int taurus_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (!prediv || mult != (divn / prediv))
 		return 0;
 
-	spin_lock_irqsave(pll_clk->lock, flags);
-	val = readl(pll_clk->reg);
-	val &= ~(clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT);
-	val |= (divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT;
-	val &= ~(clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
-	val |= (prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT;
-	writel(val, pll_clk->reg);
-	readl(pll_clk->reg);
-	spin_unlock_irqrestore(pll_clk->lock, flags);
+	mask = (clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT) |
+	       (clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
+	val = ((divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT) |
+	      ((prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT);
+	taurus_clk_rmw(pll_clk->regs, pll_clk->reg, mask, val);
+	taurus_clk_read(pll_clk->regs, pll_clk->reg);
 
 	return 0;
 }
@@ -329,13 +392,11 @@ static int taurus_clk_pll(struct device_node *np, struct taurus_clk_reg *clk_reg
 			  struct taurus_clk_param *clk_param)
 {
 	const char *parent_name;
-	void __iomem *reg;
 	struct clk_init_data init;
 	struct taurus_pll_clk *pll_clk;
 	struct clk *soc_clk;
 
 	parent_name = of_clk_get_parent_name(np, 0);
-	reg = clk_reg->regbase + clk_param->reg;
 
 	pll_clk = kzalloc(sizeof(*pll_clk), GFP_KERNEL);
 	if (!pll_clk)
@@ -348,8 +409,8 @@ static int taurus_clk_pll(struct device_node *np, struct taurus_clk_reg *clk_reg
 	init.flags = 0;
 
 	pll_clk->hw.init = &init;
-	pll_clk->reg = reg;
-	pll_clk->lock = &clk_reg->regs_lock;
+	pll_clk->regs = clk_reg;
+	pll_clk->reg = clk_param->reg;
 
 	soc_clk = clk_register(NULL, &pll_clk->hw);
 	if (!IS_ERR(soc_clk))
@@ -360,15 +421,58 @@ static int taurus_clk_pll(struct device_node *np, struct taurus_clk_reg *clk_reg
 	return IS_ERR(soc_clk) ? PTR_ERR(soc_clk) : 0;
 }
 
+static unsigned long taurus_div_recalc_rate(struct clk_hw *hw,
+					    unsigned long parent_rate)
+{
+	struct taurus_div_clk *div = to_taurus_div_clk(hw);
+	u32 val;
+
+	val = (taurus_clk_read(div->regs, div->reg) >> div->shift) &
+	      clk_mask(div->width);
+	return divider_recalc_rate(hw, parent_rate, val, NULL,
+				   TAURUS_DIV_FLAGS, div->width);
+}
+
+static int taurus_div_determine_rate(struct clk_hw *hw,
+				     struct clk_rate_request *req)
+{
+	struct taurus_div_clk *div = to_taurus_div_clk(hw);
+
+	return divider_determine_rate(hw, req, NULL, div->width,
+				      TAURUS_DIV_FLAGS);
+}
+
+static int taurus_div_set_rate(struct clk_hw *hw, unsigned long rate,
+			       unsigned long parent_rate)
+{
+	struct taurus_div_clk *div = to_taurus_div_clk(hw);
+	int val;
+
+	val = divider_get_val(rate, parent_rate, NULL, div->width,
+			      TAURUS_DIV_FLAGS);
+	if (val < 0)
+		return val;
+
+	taurus_clk_rmw(div->regs, div->reg,
+		       clk_mask(div->width) << div->shift,
+		       (u32)val << div->shift);
+	return 0;
+}
+
+static const struct clk_ops taurus_div_ops = {
+	.recalc_rate	= taurus_div_recalc_rate,
+	.determine_rate	= taurus_div_determine_rate,
+	.set_rate	= taurus_div_set_rate,
+};
+
 static int taurus_clk_divider(struct device_node *np, struct taurus_clk_reg *clk_reg,
 			      struct taurus_clk_param *clk_param)
 {
 	u8 op_shift, op_width;
 	u8 init_div = 0;
-	u32 val;
-	unsigned long flags = 0;
 	const char *parent_name;
-	void __iomem *reg;
+	struct clk_init_data init = {};
+	struct taurus_div_clk *div;
 	struct clk *soc_clk;
 
 	if (of_property_read_u8(np, "operate-shift", &op_shift))
@@ -381,40 +485,68 @@ static int taurus_clk_divider(struct device_node *np, struct taurus_clk_reg *clk
 		return -EINVAL;
 
 	parent_name = of_clk_get_parent_name(np, 0);
-	reg = clk_reg->regbase + clk_param->reg;
 
 	if (of_property_read_u8(np, "init-div", &init_div))
 		init_div = 0;
 
-	if (init_div) {
-		spin_lock_irqsave(&clk_reg->regs_lock, flags);
+	if (init_div)
+		taurus_clk_rmw(clk_reg, clk_param->reg,
+			       clk_mask(op_width) << op_shift,
+			       ((u32)init_div << 1) << op_shift);
 
-		val = readl(reg);
-		val &= ~(clk_mask(op_width) << op_shift);
-		val |= (init_div << 1) << op_shift;
-		writel(val, reg);
+	div = kzalloc(sizeof(*div), GFP_KERNEL);
+	if (!div)
+		return -ENOMEM;
 
-		spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
-	}
+	init.name = np->name;
+	init.ops = &taurus_div_ops;
+	init.parent_names = parent_name ? &parent_name : NULL;
+	init.num_parents = parent_name ? 1 : 0;
 
-	soc_clk = clk_register_divider(NULL, np->name, parent_name, 0,
-				       reg, op_shift + 1, op_width - 1,
-				       CLK_DIVIDER_ONE_BASED |
-				       CLK_DIVIDER_ALLOW_ZERO,
-				       &clk_reg->regs_lock);
+	div->hw.init = &init;
+	div->regs = clk_reg;
+	div->reg = clk_param->reg;
+	div->shift = op_shift + 1;
+	div->width = op_width - 1;
 
+	soc_clk = clk_register(NULL, &div->hw);
 	if (!IS_ERR(soc_clk))
 		of_clk_add_provider(np, of_clk_src_simple_get, soc_clk);
+	else
+		kfree(div);
 
 	return IS_ERR(soc_clk) ? PTR_ERR(soc_clk) : 0;
 }
+
+static u8 taurus_mux_get_parent(struct clk_hw *hw)
+{
+	struct taurus_mux_clk *mux = to_taurus_mux_clk(hw);
+
+	return (taurus_clk_read(mux->regs, mux->reg) >> mux->shift) & 1U;
+}
+
+static int taurus_mux_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct taurus_mux_clk *mux = to_taurus_mux_clk(hw);
+
+	taurus_clk_rmw(mux->regs, mux->reg, BIT(mux->shift),
+		       (u32)(index & 1U) << mux->shift);
+	return 0;
+}
+
+static const struct clk_ops taurus_mux_ops = {
+	.get_parent	= taurus_mux_get_parent,
+	.set_parent	= taurus_mux_set_parent,
+	.determine_rate	= __clk_mux_determine_rate,
+};
 
 static int taurus_clk_mux(struct device_node *np, struct taurus_clk_reg *clk_reg,
 			  struct taurus_clk_param *clk_param)
 {
 	u8 op_shift, num_parents;
-	void __iomem *reg;
 	const char *parent_names[2];
+	struct clk_init_data init = {};
+	struct taurus_mux_clk *mux;
 	struct clk *soc_clk;
 	int i;
 
@@ -429,21 +561,66 @@ static int taurus_clk_mux(struct device_node *np, struct taurus_clk_reg *clk_reg
 	for (i = 0; i < num_parents; i++)
 		parent_names[i] = of_clk_get_parent_name(np, i);
 
-	reg = clk_reg->regbase + clk_param->reg;
+	mux = kzalloc(sizeof(*mux), GFP_KERNEL);
+	if (!mux)
+		return -ENOMEM;
 
-	soc_clk = clk_register_mux(NULL, np->name, parent_names, num_parents,
-				   0, reg, op_shift, 1, 0, &clk_reg->regs_lock);
+	init.name = np->name;
+	init.ops = &taurus_mux_ops;
+	init.parent_names = parent_names;
+	init.num_parents = num_parents;
+
+	mux->hw.init = &init;
+	mux->regs = clk_reg;
+	mux->reg = clk_param->reg;
+	mux->shift = op_shift;
+
+	soc_clk = clk_register(NULL, &mux->hw);
 	if (!IS_ERR(soc_clk))
 		of_clk_add_provider(np, of_clk_src_simple_get, soc_clk);
+	else
+		kfree(mux);
 
 	return IS_ERR(soc_clk) ? PTR_ERR(soc_clk) : 0;
 }
 
+static int taurus_gate_enable(struct clk_hw *hw)
+{
+	struct taurus_gate_clk *gate = to_taurus_gate_clk(hw);
+
+	taurus_clk_rmw(gate->regs, gate->reg, BIT(gate->bit),
+		       gate->active_low ? 0 : BIT(gate->bit));
+	return 0;
+}
+
+static void taurus_gate_disable(struct clk_hw *hw)
+{
+	struct taurus_gate_clk *gate = to_taurus_gate_clk(hw);
+
+	taurus_clk_rmw(gate->regs, gate->reg, BIT(gate->bit),
+		       gate->active_low ? BIT(gate->bit) : 0);
+}
+
+static int taurus_gate_is_enabled(struct clk_hw *hw)
+{
+	struct taurus_gate_clk *gate = to_taurus_gate_clk(hw);
+	u32 val = taurus_clk_read(gate->regs, gate->reg);
+
+	return gate->active_low ? !(val & BIT(gate->bit)) : !!(val & BIT(gate->bit));
+}
+
+static const struct clk_ops taurus_gate_ops = {
+	.enable		= taurus_gate_enable,
+	.disable	= taurus_gate_disable,
+	.is_enabled	= taurus_gate_is_enabled,
+};
+
 static int taurus_clk_gate(struct device_node *np, struct taurus_clk_reg *clk_reg,
 			   struct taurus_clk_param *clk_param)
 {
-	u8 op_shift, gate_flags;
-	void __iomem *reg;
+	u8 op_shift;
+	struct clk_init_data init = {};
+	struct taurus_gate_clk *gate;
 	struct clk *soc_clk;
 
 	if (of_property_read_u8(np, "operate-shift", &op_shift))
@@ -451,17 +628,24 @@ static int taurus_clk_gate(struct device_node *np, struct taurus_clk_reg *clk_re
 	if (op_shift >= 32)
 		return -EINVAL;
 
-	if (of_property_read_bool(np, "active-low"))
-		gate_flags = CLK_GATE_SET_TO_DISABLE;
-	else
-		gate_flags = 0;
+	gate = kzalloc(sizeof(*gate), GFP_KERNEL);
+	if (!gate)
+		return -ENOMEM;
 
-	reg = clk_reg->regbase + clk_param->reg;
+	init.name = np->name;
+	init.ops = &taurus_gate_ops;
 
-	soc_clk = clk_register_gate(NULL, np->name, NULL, 0, reg, op_shift,
-				    gate_flags, &clk_reg->regs_lock);
+	gate->hw.init = &init;
+	gate->regs = clk_reg;
+	gate->reg = clk_param->reg;
+	gate->bit = op_shift;
+	gate->active_low = of_property_read_bool(np, "active-low");
+
+	soc_clk = clk_register(NULL, &gate->hw);
 	if (!IS_ERR(soc_clk))
 		of_clk_add_provider(np, of_clk_src_simple_get, soc_clk);
+	else
+		kfree(gate);
 
 	return IS_ERR(soc_clk) ? PTR_ERR(soc_clk) : 0;
 }
@@ -500,21 +684,16 @@ static unsigned long taurus_cpu_recalc_rate(struct clk_hw *hw,
 					    unsigned long parent_rate)
 {
 	struct taurus_cpu_daemon *cpud = to_taurus_cpu_daemon(hw);
-	unsigned long ref_rate, flags;
+	unsigned long ref_rate;
 	u32 pll0, cplldiv;
-	void __iomem *cplldiv_reg;
 	u32 prediv, mult, div, f2c_div;
 	u64 result;
 
-	cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
-
-	spin_lock_irqsave(cpud->lock, flags);
-	cplldiv = readl(cplldiv_reg);
+	cplldiv = taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	if (cplldiv & BIT(TAURUS_CPLLDIV_CF_SEL))
-		pll0 = readl(cpud->reg + TAURUS_REG_FPLL0);
+		pll0 = taurus_clk_read(cpud->regs, TAURUS_REG_FPLL0);
 	else
-		pll0 = readl(cpud->reg + TAURUS_REG_CPLL0);
-	spin_unlock_irqrestore(cpud->lock, flags);
+		pll0 = taurus_clk_read(cpud->regs, TAURUS_REG_CPLL0);
 
 	if (!((pll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH)))
 		return 0;
@@ -564,11 +743,11 @@ static long taurus_cpu_round_rate(struct clk_hw *hw, unsigned long rate,
 
 static int taurus_cpu_wait_cpll_lock(struct taurus_cpu_daemon *cpud)
 {
-	void __iomem *int_reg = cpud->reg + TAURUS_REG_SYS_INT;
 	unsigned int i;
 
 	for (i = 0; i < TAURUS_DELAY_PLL_FOR_LOCK / 10; i++) {
-		if (readl(int_reg) & BIT(TAURUS_SYS_INT_CPLL_LOCK))
+		if (taurus_clk_read(cpud->regs, TAURUS_REG_SYS_INT) &
+		    BIT(TAURUS_SYS_INT_CPLL_LOCK))
 			return 0;
 		udelay(10);
 	}
@@ -579,78 +758,60 @@ static int taurus_cpu_wait_cpll_lock(struct taurus_cpu_daemon *cpud)
 static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
 				    u32 prediv, u32 divn, bool same_pll)
 {
-	void __iomem *cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
-	void __iomem *cpll0_reg = cpud->reg + TAURUS_REG_CPLL0;
-	unsigned long flags;
 	u32 v;
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cplldiv_reg);
-	writel(v | BIT(TAURUS_CPLLDIV_CF_SEL), cplldiv_reg);
-	readl(cplldiv_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
+	taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLLDIV,
+		       BIT(TAURUS_CPLLDIV_CF_SEL), BIT(TAURUS_CPLLDIV_CF_SEL));
+	taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
 
-	v = readl(cplldiv_reg);
+	v = taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	if (!(v & BIT(TAURUS_CPLLDIV_CF_SEL)))
 		return -EIO;
 
 	if (!same_pll) {
-		spin_lock_irqsave(cpud->lock, flags);
-		v = readl(cpll0_reg);
-		v &= ~(clk_mask(TAURUS_CPLL_RSTB_WIDTH) << TAURUS_CPLL_RSTB_SHIFT);
-		writel(v, cpll0_reg);
-		readl(cpll0_reg);
-		spin_unlock_irqrestore(cpud->lock, flags);
+		taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLL0,
+			       clk_mask(TAURUS_CPLL_RSTB_WIDTH) << TAURUS_CPLL_RSTB_SHIFT,
+			       0);
+		taurus_clk_read(cpud->regs, TAURUS_REG_CPLL0);
 		udelay(TAURUS_DELAY_PLL_FOR_RESET);
 
-		spin_lock_irqsave(cpud->lock, flags);
-		v = readl(cpll0_reg);
-		v &= ~(clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT);
-		v |= (divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT;
-		v &= ~(clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT);
-		v |= (prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT;
-		v &= ~BIT(TAURUS_PREDIV_BPS_SHIFT);
-		writel(v, cpll0_reg);
-		readl(cpll0_reg);
-		v = readl(cplldiv_reg);
-		writel(v | BIT(TAURUS_CPLLDIV_MODE_OVERRIDE), cplldiv_reg);
-		readl(cplldiv_reg);
-		spin_unlock_irqrestore(cpud->lock, flags);
+		taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLL0,
+			       (clk_mask(TAURUS_DIVN_WIDTH) << TAURUS_DIVN_SHIFT) |
+			       (clk_mask(TAURUS_PREDIV_WIDTH) << TAURUS_PREDIV_SHIFT) |
+			       BIT(TAURUS_PREDIV_BPS_SHIFT),
+			       ((divn - TAURUS_DIVN_BASE) << TAURUS_DIVN_SHIFT) |
+			       ((prediv - TAURUS_PREDIV_BASE) << TAURUS_PREDIV_SHIFT));
+		taurus_clk_read(cpud->regs, TAURUS_REG_CPLL0);
+		taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLLDIV,
+			       BIT(TAURUS_CPLLDIV_MODE_OVERRIDE),
+			       BIT(TAURUS_CPLLDIV_MODE_OVERRIDE));
+		taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 
-		spin_lock_irqsave(cpud->lock, flags);
-		v = readl(cpll0_reg);
-		v |= BIT(TAURUS_CPLL_RSTB_SHIFT);
-		writel(v, cpll0_reg);
-		readl(cpll0_reg);
-		spin_unlock_irqrestore(cpud->lock, flags);
+		taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLL0,
+			       BIT(TAURUS_CPLL_RSTB_SHIFT),
+			       BIT(TAURUS_CPLL_RSTB_SHIFT));
+		taurus_clk_read(cpud->regs, TAURUS_REG_CPLL0);
 		if (taurus_cpu_wait_cpll_lock(cpud))
 			pr_warn("taurus-clk: CPLL lock timeout, continuing\n");
 		udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
 	} else {
-		spin_lock_irqsave(cpud->lock, flags);
-		v = readl(cplldiv_reg);
-		writel(v | BIT(TAURUS_CPLLDIV_MODE_OVERRIDE), cplldiv_reg);
-		readl(cplldiv_reg);
-		spin_unlock_irqrestore(cpud->lock, flags);
+		taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLLDIV,
+			       BIT(TAURUS_CPLLDIV_MODE_OVERRIDE),
+			       BIT(TAURUS_CPLLDIV_MODE_OVERRIDE));
+		taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	}
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cplldiv_reg);
-	v &= ~clk_mask(TAURUS_CPLLDIV_CORTEX_WIDTH);
-	v |= div << 1;
-	v |= BIT(TAURUS_CPLLDIV_OVERRIDE);
-	writel(v, cplldiv_reg);
-	readl(cplldiv_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
+	taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLLDIV,
+		       clk_mask(TAURUS_CPLLDIV_CORTEX_WIDTH) |
+		       BIT(TAURUS_CPLLDIV_OVERRIDE),
+		       (div << 1) | BIT(TAURUS_CPLLDIV_OVERRIDE));
+	taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
 
-	spin_lock_irqsave(cpud->lock, flags);
-	v = readl(cplldiv_reg);
-	v &= ~BIT(TAURUS_CPLLDIV_CF_SEL);
-	writel(v, cplldiv_reg);
-	readl(cplldiv_reg);
-	spin_unlock_irqrestore(cpud->lock, flags);
+	taurus_clk_rmw(cpud->regs, TAURUS_REG_CPLLDIV,
+		       BIT(TAURUS_CPLLDIV_CF_SEL), 0);
+	taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
 	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
 
 	return 0;
@@ -659,14 +820,11 @@ static int taurus_cpu_program_clock(struct taurus_cpu_daemon *cpud, u32 div,
 static int taurus_cpu_apply_rate_locked(struct taurus_cpu_daemon *cpud,
 					unsigned long rate)
 {
-	void __iomem *cplldiv_reg = cpud->reg + TAURUS_REG_CPLLDIV;
-	void __iomem *cpll0_reg = cpud->reg + TAURUS_REG_CPLL0;
 	u32 cpll0, cplldiv, fpll0, pediv;
 	u32 cur_divn, cur_prediv, cur_div, cur_rstb;
 	unsigned long ref_rate;
 	unsigned long long target;
 	u32 mult = 0, div = 0, prediv = 0, divn = 0;
-	unsigned long flags = 0;
 	bool same_pll;
 	int ret, i;
 
@@ -698,12 +856,10 @@ static int taurus_cpu_apply_rate_locked(struct taurus_cpu_daemon *cpud,
 	if (!prediv || mult != (divn / prediv))
 		return -EINVAL;
 
-	spin_lock_irqsave(cpud->lock, flags);
-	cplldiv = readl(cplldiv_reg);
-	cpll0 = readl(cpll0_reg);
-	fpll0 = readl(cpud->reg + TAURUS_REG_FPLL0);
-	pediv = readl(cpud->reg + TAURUS_REG_PEDIV);
-	spin_unlock_irqrestore(cpud->lock, flags);
+	cplldiv = taurus_clk_read(cpud->regs, TAURUS_REG_CPLLDIV);
+	cpll0 = taurus_clk_read(cpud->regs, TAURUS_REG_CPLL0);
+	fpll0 = taurus_clk_read(cpud->regs, TAURUS_REG_FPLL0);
+	pediv = taurus_clk_read(cpud->regs, TAURUS_REG_PEDIV);
 
 	cur_divn = (cpll0 & clk_mask(TAURUS_DIVN_WIDTH)) + TAURUS_DIVN_BASE;
 	cur_prediv = ((cpll0 >> TAURUS_PREDIV_SHIFT) & clk_mask(TAURUS_PREDIV_WIDTH)) +
@@ -778,12 +934,9 @@ static int taurus_cpu_reboot_notify(struct notifier_block *nb,
 static int taurus_cpu_init(struct clk_hw *hw)
 {
 	struct taurus_cpu_daemon *cpud = to_taurus_cpu_daemon(hw);
-	void __iomem *cpllmux_reg;
 
-	cpllmux_reg = cpud->reg + TAURUS_REG_CPLLMUX;
-
-	writel(TAURUS_CPLLMUX_MAGIC, cpllmux_reg);
-	readl(cpllmux_reg);
+	taurus_clk_write(cpud->regs, TAURUS_REG_CPLLMUX, TAURUS_CPLLMUX_MAGIC);
+	taurus_clk_read(cpud->regs, TAURUS_REG_CPLLMUX);
 	return 0;
 }
 
@@ -802,7 +955,6 @@ static int taurus_clk_cpu_daemon(struct device_node *np,
 	unsigned long ref_rate, min_rate, max_rate;
 	int i;
 	struct clk *cpu_clk;
-	void __iomem *reg;
 	int strap;
 	u32 cplldiv;
 	unsigned long mult, div;
@@ -834,17 +986,15 @@ static int taurus_clk_cpu_daemon(struct device_node *np,
 	max_rate = ref_rate * taurus_cpu_strap_speed_table[7].pll /
 		   taurus_cpu_strap_speed_table[7].div;
 
-	reg = clk_reg->regbase + TAURUS_REG_STRAP;
-	strap = (readl(reg) >> TAURUS_STRAP_SPEED_SHIFT) &
-		clk_mask(TAURUS_STRAP_SPEED_WIDTH);
+	strap = (taurus_clk_read(clk_reg, TAURUS_REG_STRAP) >>
+		 TAURUS_STRAP_SPEED_SHIFT) & clk_mask(TAURUS_STRAP_SPEED_WIDTH);
 	mult = taurus_cpu_strap_speed_table[strap].pll;
 	div = taurus_cpu_strap_speed_table[strap].div;
 	rate = (u64)ref_rate * (u64)mult;
 	do_div(rate, div);
 	cpud->strap_rate = (unsigned long)rate;
 
-	reg = clk_reg->regbase + TAURUS_REG_CPLLDIV;
-	cplldiv = readl(reg);
+	cplldiv = taurus_clk_read(clk_reg, TAURUS_REG_CPLLDIV);
 	if (cplldiv & BIT(TAURUS_CPLLDIV_MODE_OVERRIDE)) {
 		pr_info("taurus-clk: CPLL clock has been initialized, skip CPLL init\n");
 	} else {
@@ -860,8 +1010,7 @@ static int taurus_clk_cpu_daemon(struct device_node *np,
 	init.flags = CLK_GET_RATE_NOCACHE;
 
 	mutex_init(&cpud->mlock);
-	cpud->reg = clk_reg->regbase;
-	cpud->lock = &clk_reg->regs_lock;
+	cpud->regs = clk_reg;
 	cpud->hw.init = &init;
 
 	cpu_clk = clk_register(NULL, &cpud->hw);
@@ -903,38 +1052,34 @@ static int (*taurus_clk_setup_fns[])(struct device_node *np,
 
 static void __init taurus_pe_ensure_fpll_clk(struct taurus_clk_reg *clk_reg)
 {
-	void __iomem *pediv_reg = clk_reg->regbase + TAURUS_REG_PEDIV;
-	u32 pediv, fpll0, rst;
-	unsigned long flags;
+	u32 pediv, fpll0, rst, mask, val;
 
-	spin_lock_irqsave(&clk_reg->regs_lock, flags);
-	pediv = readl(pediv_reg);
-	if (!(pediv & BIT(TAURUS_PEDIV_OFFLOAD_SEL))) {
-		spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
+	pediv = taurus_clk_read(clk_reg, TAURUS_REG_PEDIV);
+	if (!(pediv & BIT(TAURUS_PEDIV_OFFLOAD_SEL)))
 		return;
-	}
 
 	/*
 	 * Switch mux_pe from CPLL (div_c2f) back to FPLL (div_fpll) only when
 	 * FPLL is active and both Taroko RCPU cores are held in reset so any
 	 * bootloader-owned PE is never glitched.
 	 */
-	fpll0 = readl(clk_reg->regbase + TAURUS_REG_FPLL0);
-	rst = readl(clk_reg->regbase + TAURUS_REG_BLOCK_RESET);
+	fpll0 = taurus_clk_read(clk_reg, TAURUS_REG_FPLL0);
+	rst = taurus_clk_read(clk_reg, TAURUS_REG_BLOCK_RESET);
 	if (!((fpll0 >> TAURUS_CPLL_RSTB_SHIFT) & clk_mask(TAURUS_CPLL_RSTB_WIDTH)) ||
 	    (rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
-		spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
 		pr_warn("taurus-clk: PEDIV.offload_sel=1 kept (fpll0=0x%08x rst=0x%08x)\n",
 			fpll0, rst);
 		return;
 	}
 
-	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK))
-		pediv |= TAURUS_PEDIV_FPLL_DIV_DEF;
-	pediv &= ~BIT(TAURUS_PEDIV_OFFLOAD_SEL);
-	writel(pediv, pediv_reg);
-	readl(pediv_reg);
-	spin_unlock_irqrestore(&clk_reg->regs_lock, flags);
+	mask = BIT(TAURUS_PEDIV_OFFLOAD_SEL);
+	val = 0;
+	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK)) {
+		mask |= TAURUS_PEDIV_FPLL_DIV_MASK;
+		val |= TAURUS_PEDIV_FPLL_DIV_DEF;
+	}
+	taurus_clk_rmw(clk_reg, TAURUS_REG_PEDIV, mask, val);
+	pediv = taurus_clk_read(clk_reg, TAURUS_REG_PEDIV);
 	udelay(TAURUS_DELAY_PLL_FOR_SWITCH);
 
 	pr_info("taurus-clk: switched idle PE clock mux from CPLL to FPLL (PEDIV=0x%08x)\n",
@@ -952,12 +1097,16 @@ static void __init taurus_soc_clks_setup(struct device_node *np)
 	if (!soc_clk_reg)
 		return;
 
-	soc_clk_reg->regbase = of_iomap(np, 0);
-	if (!soc_clk_reg->regbase) {
-		kfree(soc_clk_reg);
-		return;
-	}
 	spin_lock_init(&soc_clk_reg->regs_lock);
+	soc_clk_reg->glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (IS_ERR(soc_clk_reg->glb)) {
+		soc_clk_reg->glb = NULL;
+		soc_clk_reg->regbase = of_iomap(np, 0);
+		if (!soc_clk_reg->regbase) {
+			kfree(soc_clk_reg);
+			return;
+		}
+	}
 	taurus_pe_ensure_fpll_clk(soc_clk_reg);
 
 	for_each_child_of_node(np, childnp) {

@@ -115,7 +115,7 @@ static void rtl_epon_csr_reset(struct rtl9617c_pon *pon)
 	msleep(100);
 	rtl_pon_update(pon->epon_control, reset | GENMASK(18, 16), reset | (3 << 16));
 	msleep(100);
-	writel(0x30f, pon->control);
+	rtl_pon_ctrl_update(pon, 0x3ff, 0x30f);
 	msleep(100);
 }
 
@@ -185,9 +185,9 @@ int rtl_pon_epon_prepare_locked(struct rtl9617c_pon *pon)
 	rtl_pon_update(pon->mac + TX_1G,
 		BIT(0) | BIT(1) | BIT(3) | GENMASK(23, 20) | BIT(25) | BIT(30), 0);
 	rtl_pon_update(pon->mac + MAX_PACKET_1G, GENMASK(13, 0), EPON_FRAME_LIMIT);
-	rtl_pon_update(pon->control, BIT(1), 0);
+	rtl_pon_ctrl_update(pon, BIT(1), 0);
 	msleep(1);
-	rtl_pon_update(pon->control, BIT(1), BIT(1));
+	rtl_pon_ctrl_update(pon, BIT(1), BIT(1));
 	if (pon->mode == RTL_PON_EPON_1G) {
 		status = readl(pon->mac + EPON_STATIC) & BIT(0);
 		rtl_pon_update(pon->mac + EPON_STATIC, BIT(0), status ^ BIT(0));

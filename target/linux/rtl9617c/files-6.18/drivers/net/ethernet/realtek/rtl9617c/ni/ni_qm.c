@@ -1840,9 +1840,9 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	rtl_ni_rmw(ni, RTL_QM_RMU0_CTRL, RTL_QM_RMU0_RX_EN, 0);
 	rtl_ni_rmw(ni, RTL_QM_ES_CTRL, RTL_QM_ES_TX_EN, 0);
 
-	writel(readl(ni->reset) | QM_RESET_BIT, ni->reset);
+	rtl_ni_reset_rmw(ni, 0, QM_RESET_BIT);
 	usleep_range(1000, 2000);
-	writel(readl(ni->reset) & ~QM_RESET_BIT, ni->reset);
+	rtl_ni_reset_rmw(ni, QM_RESET_BIT, 0);
 	ret = regmap_read_poll_timeout(ni->regs, RTL_QM_PHY_PORT_STS, val,
 				       val & RTL_QM_PHY_PORT_INIT_DONE,
 				       1, 100000);

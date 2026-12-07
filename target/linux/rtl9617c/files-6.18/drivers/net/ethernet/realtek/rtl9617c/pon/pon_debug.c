@@ -33,7 +33,7 @@ module_param_named(debug, rtl9617c_pon_debug, uint, 0644);
 MODULE_PARM_DESC(debug, "Enable pr_debug tracing for the PON block (0=off)");
 
 bool pon_debug_poke;
-module_param_named(debug_poke, pon_debug_poke, bool, 0644);
+module_param_named(debug_poke, pon_debug_poke, bool, 0444);
 MODULE_PARM_DESC(debug_poke, "Enable the experimental reg_write debugfs channel");
 
 static struct rtl9617c_pon *pon_debug_dev;

@@ -135,9 +135,9 @@ static int rtl_ni_port_serdes_apply(struct rtl9617c_ni_port *port,
 	int ret;
 
 	if (port->id == RTL_NI_PORT_P6) {
-		writel(readl(ni->reset) | GLB_RESET_QXGMII, ni->reset);
+		rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
 		udelay(1);
-		writel(readl(ni->reset) & ~GLB_RESET_QXGMII, ni->reset);
+		rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
 	}
 
 	ret = phy_set_mode_ext(port->serdes, PHY_MODE_ETHERNET, interface);
@@ -196,9 +196,9 @@ int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
 	if (!has_serdes)
 		return 0;
 
-	writel(readl(ni->reset) | GLB_RESET_QXGMII, ni->reset);
+	rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
 	msleep(50);
-	writel(readl(ni->reset) & ~GLB_RESET_QXGMII, ni->reset);
+	rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
 	usleep_range(1000, 2000);
 
 	for (id = 0; id < RTL_NI_PORTS; id++) {

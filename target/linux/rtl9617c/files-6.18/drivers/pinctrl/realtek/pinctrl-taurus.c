@@ -105,20 +105,22 @@ static bool taurus_is_valid_gpio_pin(int pin_num)
 	return true;
 }
 
-static void taurus_pin_sel(const struct taurus_pinmap *pmap, int pin_num,
-			   int *reg, int *bit)
+static int taurus_pin_sel(const struct taurus_pinmap *pmap, int pin_num,
+			  int *reg, int *bit)
 {
 	*bit = (pin_num % PINS_PER_COLLECTION);
 
 	if (pin_num >= (PINS_PER_COLLECTION * GPIO_GROUP)) {
 		*reg = ((pin_num - PINS_PER_COLLECTION * GPIO_GROUP) /
 			PINS_PER_COLLECTION) * 4;
-	} else {
-		if (taurus_is_valid_gpio_pin(pin_num))
-			*reg = (pin_num / PINS_PER_COLLECTION) * 4 + GPIO0_MUX_OFFSET;
-		else
-			*reg = 0;
+		return 0;
 	}
+
+	if (!taurus_is_valid_gpio_pin(pin_num))
+		return -EINVAL;
+
+	*reg = (pin_num / PINS_PER_COLLECTION) * 4 + GPIO0_MUX_OFFSET;
+	return 0;
 }
 
 static int taurus_is_pinmux(int reg_off)
@@ -131,15 +133,26 @@ static int taurus_set_mux(struct pinctrl_dev *pctldev, unsigned selector,
 {
 	struct taurus_pinmap *pmap = pinctrl_dev_get_drvdata(pctldev);
 	unsigned long flags;
-	int bit_off, reg_off;
+	int bit_off, reg_off, ret;
 	u32 reg;
 
-	taurus_pin_sel(pmap, group, &reg_off, &bit_off);
+	if (selector >= ARRAY_SIZE(taurus_functions))
+		return -EINVAL;
+
+	ret = taurus_pin_sel(pmap, group, &reg_off, &bit_off);
+	if (ret)
+		return ret;
+
+	/* selector 0 ("gpio") only applies to GPIO_x_MUX registers (bit=1 => GPIO). */
+	if (selector == 0 && taurus_is_pinmux(reg_off))
+		return -EINVAL;
 
 	spin_lock_irqsave(&pmap->lock, flags);
 	reg = readl_relaxed(pmap->regs + reg_off);
 
 	if (taurus_is_pinmux(reg_off))
+		reg |= BIT(bit_off);
+	else if (selector == 0)
 		reg |= BIT(bit_off);
 	else
 		reg &= ~BIT(bit_off);
@@ -156,10 +169,12 @@ static int taurus_pmx_request_gpio(struct pinctrl_dev *pcdev,
 {
 	struct taurus_pinmap *pmap = pinctrl_dev_get_drvdata(pcdev);
 	unsigned long flags;
-	int bit_off, reg_off;
+	int bit_off, reg_off, ret;
 	u32 reg;
 
-	taurus_pin_sel(pmap, offset, &reg_off, &bit_off);
+	ret = taurus_pin_sel(pmap, offset, &reg_off, &bit_off);
+	if (ret)
+		return ret;
 
 	if (taurus_is_pinmux(reg_off))
 		return -EBUSY;

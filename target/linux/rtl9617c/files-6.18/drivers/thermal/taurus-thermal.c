@@ -99,7 +99,7 @@ static int taurus_thermal_probe(struct platform_device *pdev)
 	else
 		priv->deviation = reg_v;
 
-	mdelay(300);
+	msleep(300);
 	readl_relaxed(priv->sensor + TAURUS_TMS_REG_C);
 	readl_relaxed(priv->sensor + TAURUS_TMS_REG_DATA);
 	readl_relaxed(priv->sensor + TAURUS_TMS_REG_DATA);
@@ -123,6 +123,7 @@ static struct platform_driver taurus_thermal_driver = {
 	.driver = {
 		   .name = "taurus_thermal",
 		   .of_match_table = taurus_thermal_id_table,
+		   .probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		   },
 };
 builtin_platform_driver(taurus_thermal_driver);

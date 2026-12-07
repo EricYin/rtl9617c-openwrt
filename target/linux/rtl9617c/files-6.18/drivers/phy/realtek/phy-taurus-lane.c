@@ -2,11 +2,16 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <dt-bindings/phy/realtek-taurus-phy.h>
+
+#define TAURUS_GLOBAL_BASE			0xf4320000UL
+#define TAURUS_GLOBAL_SIZE			0x1000UL
 
 #define TAURUS_USB2_LPM_PLL_ALIVE		BIT(4)
 #define TAURUS_USB2_PORT_1_CLOSE		BIT(5)
@@ -89,6 +94,9 @@ struct taurus_lane {
 
 struct taurus_lane_core {
 	struct device *dev;
+	struct regmap *glb;
+	u32 ctrl_off;
+	u32 pwr_off;
 	void __iomem *reg_ctrl;
 	void __iomem *reg_pwr;
 	struct mutex lock;
@@ -162,8 +170,17 @@ static int taurus_lane_sgmii_config(struct taurus_lane *lane, bool enable)
 
 	switch (lane->id) {
 	case TAURUS_PHY_S3_SGMII:
-		writel(0x00000030, core->reg_ctrl + TAURUS_PHY_SGMII_MISC_CONTROL);
-		writel(0x34200248, core->reg_ctrl + TAURUS_PHY_SGMII_PCS_CONTROL);
+		if (core->glb) {
+			regmap_write(core->glb,
+				     core->ctrl_off + TAURUS_PHY_SGMII_MISC_CONTROL,
+				     0x00000030);
+			regmap_write(core->glb,
+				     core->ctrl_off + TAURUS_PHY_SGMII_PCS_CONTROL,
+				     0x34200248);
+		} else {
+			writel(0x00000030, core->reg_ctrl + TAURUS_PHY_SGMII_MISC_CONTROL);
+			writel(0x34200248, core->reg_ctrl + TAURUS_PHY_SGMII_PCS_CONTROL);
+		}
 		break;
 	}
 
@@ -283,21 +300,36 @@ static int taurus_lane_power_config(struct taurus_lane *lane, bool enable)
 
 	mutex_lock(&core->lock);
 
-	ctrl_v = readl(core->reg_ctrl);
-	pwr_v = readl(core->reg_pwr);
-
-	if (enable) {
-		ctrl_v |= ctrl_en_set_m;
-		ctrl_v &= ~ctrl_en_clr_m;
-		pwr_v |= pwr_en_set_m;
-		pwr_v &= ~pwr_en_clr_m;
+	if (core->glb) {
+		if (enable) {
+			regmap_update_bits(core->glb, core->ctrl_off,
+					   ctrl_en_set_m | ctrl_en_clr_m,
+					   ctrl_en_set_m & ~ctrl_en_clr_m);
+			regmap_update_bits(core->glb, core->pwr_off,
+					   pwr_en_set_m | pwr_en_clr_m,
+					   pwr_en_set_m & ~pwr_en_clr_m);
+		} else {
+			regmap_update_bits(core->glb, core->pwr_off,
+					   pwr_en_set_m | pwr_dis_set_m,
+					   pwr_dis_set_m);
+		}
 	} else {
-		pwr_v &= ~pwr_en_set_m;
-		pwr_v |= pwr_dis_set_m;
-	}
+		ctrl_v = readl(core->reg_ctrl);
+		pwr_v = readl(core->reg_pwr);
 
-	writel(ctrl_v, core->reg_ctrl);
-	writel(pwr_v, core->reg_pwr);
+		if (enable) {
+			ctrl_v |= ctrl_en_set_m;
+			ctrl_v &= ~ctrl_en_clr_m;
+			pwr_v |= pwr_en_set_m;
+			pwr_v &= ~pwr_en_clr_m;
+		} else {
+			pwr_v &= ~pwr_en_set_m;
+			pwr_v |= pwr_dis_set_m;
+		}
+
+		writel(ctrl_v, core->reg_ctrl);
+		writel(pwr_v, core->reg_pwr);
+	}
 
 	mutex_unlock(&core->lock);
 
@@ -388,16 +420,38 @@ static int taurus_lane_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "control");
 	if (!res)
 		return -EINVAL;
-	core->reg_ctrl = devm_ioremap(dev, res->start, resource_size(res));
-	if (!core->reg_ctrl)
-		return -ENOMEM;
+	if (res->start >= TAURUS_GLOBAL_BASE &&
+	    res->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE) {
+		struct resource *pwr_res;
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "power");
-	if (!res)
-		return -EINVAL;
-	core->reg_pwr = devm_ioremap(dev, res->start, resource_size(res));
-	if (!core->reg_pwr)
-		return -ENOMEM;
+		pwr_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "power");
+		if (!pwr_res)
+			return -EINVAL;
+		if (pwr_res->start >= TAURUS_GLOBAL_BASE &&
+		    pwr_res->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE) {
+			struct regmap *glb;
+
+			glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+			if (!IS_ERR(glb)) {
+				core->glb = glb;
+				core->ctrl_off = (u32)(res->start - TAURUS_GLOBAL_BASE);
+				core->pwr_off = (u32)(pwr_res->start - TAURUS_GLOBAL_BASE);
+			}
+		}
+	}
+
+	if (!core->glb) {
+		core->reg_ctrl = devm_ioremap(dev, res->start, resource_size(res));
+		if (!core->reg_ctrl)
+			return -ENOMEM;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "power");
+		if (!res)
+			return -EINVAL;
+		core->reg_pwr = devm_ioremap(dev, res->start, resource_size(res));
+		if (!core->reg_pwr)
+			return -ENOMEM;
+	}
 
 	mutex_init(&core->lock);
 

@@ -166,7 +166,7 @@
 		ranges;
 
 		soc_id: soc {
-			compatible = "realtek,taurus-soc";
+			compatible = "realtek,taurus-soc", "syscon";
 			reg = <0 0xf4320000 0 0x1000>;
 		};
 
@@ -423,7 +423,7 @@
 
 		watchdog: watchdog@f432901c {
 			compatible = "realtek,taurus-wdt";
-			reg = <0 0xf432901c 0 0x30>,
+			reg = <0 0xf432901c 0 0x34>,
 			      <0 0xf43200c0 0 0x4>;
 			interrupt-parent = <&per_ictl>;
 			interrupts = <TAURUS_IRQ_PER_WDT>;

@@ -43,31 +43,52 @@ static inline void rtl_pon_wr(struct rtl9617c_pon *pon, u32 reg, u32 value)
  * each sub-block inside 0x4f5500000 raises a synchronous external abort on
  * bus access while held in reset.
  */
+static inline u32 rtl_pon_ctrl_read(struct rtl9617c_pon *pon)
+{
+	u32 val = 0;
+
+	if (pon->glb) {
+		regmap_read(pon->glb, pon->control_off, &val);
+		return val;
+	}
+	return readl(pon->control);
+}
+
+static inline void rtl_pon_ctrl_update(struct rtl9617c_pon *pon,
+				       u32 mask, u32 value)
+{
+	if (pon->glb) {
+		regmap_update_bits(pon->glb, pon->control_off, mask, value);
+		return;
+	}
+	rtl_pon_update(pon->control, mask, value);
+}
+
 static inline bool rtl_pon_serdes_csr_ready(struct rtl9617c_pon *pon)
 {
-	return !!(readl(pon->control) & RTL_PON_CTRL_PSDS_CSR_RST_N);
+	return !!(rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_PSDS_CSR_RST_N);
 }
 
 static inline bool rtl_pon_puc_ready(struct rtl9617c_pon *pon)
 {
-	return !!(readl(pon->control) & RTL_PON_CTRL_PUC_RST_N);
+	return !!(rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_PUC_RST_N);
 }
 
 static inline bool rtl_pon_pdc_ready(struct rtl9617c_pon *pon)
 {
-	return !!(readl(pon->control) & RTL_PON_CTRL_PDC_RST_N);
+	return !!(rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_PDC_RST_N);
 }
 
 static inline bool rtl_pon_epon_mac_ready(struct rtl9617c_pon *pon)
 {
-	return (readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	return (rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_EPON_MODE) &&
 	       (readl(pon->epon_control) & RTL_EPON_CTRL_RST_N_MASK) ==
 	       RTL_EPON_CTRL_RST_N_MASK;
 }
 
 static inline bool rtl_pon_gpon_mac_ready(struct rtl9617c_pon *pon)
 {
-	return !(readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	return !(rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_EPON_MODE) &&
 	       (readl(pon->gpon_control) &
 		(RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_GPON_RST_N)) ==
 	       (RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_GPON_RST_N);
@@ -75,7 +96,7 @@ static inline bool rtl_pon_gpon_mac_ready(struct rtl9617c_pon *pon)
 
 static inline bool rtl_pon_xgtc_mac_ready(struct rtl9617c_pon *pon)
 {
-	return !(readl(pon->control) & RTL_PON_CTRL_EPON_MODE) &&
+	return !(rtl_pon_ctrl_read(pon) & RTL_PON_CTRL_EPON_MODE) &&
 	       (readl(pon->gpon_control) &
 		(RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_XGTC_RST_N)) ==
 	       (RTL_GPON_CTRL_ANI_RST_N | RTL_GPON_CTRL_XGTC_RST_N);

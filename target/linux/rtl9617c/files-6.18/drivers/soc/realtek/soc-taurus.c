@@ -2,10 +2,12 @@
 #include <linux/arm-smccc.h>
 #include <linux/dma-map-ops.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/sys_soc.h>
 
@@ -104,19 +106,20 @@ static int taurus_smc_buff_read(u32 smc_id, void *buf, size_t len)
 	return 0;
 }
 
-static void taurus_clock_probe(struct taurus_soc_priv *soc, void __iomem *base)
+static void taurus_clock_probe(struct taurus_soc_priv *soc, struct regmap *glb)
 {
 	u32 ref_clk = 25 * MHZ;
-	u32 strap, cpll0, epll0, fpll0, cplldiv, eplldiv, eplldiv2, pediv;
+	u32 strap = 0, cpll0 = 0, epll0 = 0, fpll0 = 0;
+	u32 cplldiv = 0, eplldiv = 0, eplldiv2 = 0, pediv = 0;
 
-	strap = readl(base + TAURUS_REG_STRAP);
-	cpll0 = readl(base + TAURUS_REG_CPLL0);
-	epll0 = readl(base + TAURUS_REG_EPLL0);
-	fpll0 = readl(base + TAURUS_REG_FPLL0);
-	cplldiv = readl(base + TAURUS_REG_CPLLDIV);
-	eplldiv = readl(base + TAURUS_REG_EPLLDIV);
-	eplldiv2 = readl(base + TAURUS_REG_EPLLDIV2);
-	pediv = readl(base + TAURUS_REG_PEDIV);
+	regmap_read(glb, TAURUS_REG_STRAP, &strap);
+	regmap_read(glb, TAURUS_REG_CPLL0, &cpll0);
+	regmap_read(glb, TAURUS_REG_EPLL0, &epll0);
+	regmap_read(glb, TAURUS_REG_FPLL0, &fpll0);
+	regmap_read(glb, TAURUS_REG_CPLLDIV, &cplldiv);
+	regmap_read(glb, TAURUS_REG_EPLLDIV, &eplldiv);
+	regmap_read(glb, TAURUS_REG_EPLLDIV2, &eplldiv2);
+	regmap_read(glb, TAURUS_REG_PEDIV, &pediv);
 
 	if (cpll0 & BIT(14))
 		soc->cpll = ref_clk * ((cpll0 & 0xff) + 3);
@@ -218,25 +221,20 @@ static void taurus_soc_register(struct taurus_soc_priv *soc)
 static int taurus_soc_probe(struct platform_device *pdev)
 {
 	struct taurus_soc_priv *soc;
-	struct resource *mem;
 	struct arm_smccc_res res;
-	void __iomem *base;
-	u32 v;
+	struct regmap *glb;
+	u32 v = 0;
 	int rev;
 
 	soc = devm_kzalloc(&pdev->dev, sizeof(*soc), GFP_KERNEL);
 	if (!soc)
 		return -ENOMEM;
 
-	mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!mem)
-		return -EINVAL;
+	glb = syscon_node_to_regmap(pdev->dev.of_node);
+	if (IS_ERR(glb))
+		return PTR_ERR(glb);
 
-	base = devm_ioremap(&pdev->dev, mem->start, resource_size(mem));
-	if (!base)
-		return -ENOMEM;
-
-	v = readl(base);
+	regmap_read(glb, 0, &v);
 	if (TAURUS_CHIP_ID_GET(v) != TAURUS_CHIP_ID_CA8277C)
 		return -ENODEV;
 
@@ -253,7 +251,7 @@ static int taurus_soc_probe(struct platform_device *pdev)
 		rev = 'A';
 	soc->soc.chip_revision = (u8)rev;
 
-	taurus_clock_probe(soc, base);
+	taurus_clock_probe(soc, glb);
 
 	glb_soc = soc;
 	platform_set_drvdata(pdev, soc);

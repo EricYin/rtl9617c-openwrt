@@ -3,14 +3,19 @@
 #include <linux/hw_random.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <linux/iopoll.h>
 
 #define TAURUS_GLOBAL_CONFIG		0xf43200c0
+#define TAURUS_GLOBAL_CONFIG_OFF	0x0c0U
 #define TAURUS_GLOBAL_CONFIG_TRNG_PD	BIT(20)
 
 #define TAURUS_RNG_CTRL		0x00
@@ -170,20 +175,39 @@ static irqreturn_t taurus_trng_irq_handler(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-static int taurus_trng_init(struct taurus_trng_ctrl *t)
+static int taurus_trng_set_pd(struct device *dev, bool power_down)
 {
-	struct device *dev = t->dev;
+	struct regmap *glb;
 	void __iomem *reg;
 	u32 reg_v;
 
-	reg = devm_ioremap(dev, TAURUS_GLOBAL_CONFIG, 4);
+	glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (!IS_ERR(glb))
+		return regmap_update_bits(glb, TAURUS_GLOBAL_CONFIG_OFF,
+					  TAURUS_GLOBAL_CONFIG_TRNG_PD,
+					  power_down ? TAURUS_GLOBAL_CONFIG_TRNG_PD : 0);
+
+	reg = ioremap(TAURUS_GLOBAL_CONFIG, 4);
 	if (!reg)
 		return -ENOMEM;
 
 	reg_v = readl(reg);
-	reg_v &= ~TAURUS_GLOBAL_CONFIG_TRNG_PD;
+	if (power_down)
+		reg_v |= TAURUS_GLOBAL_CONFIG_TRNG_PD;
+	else
+		reg_v &= ~TAURUS_GLOBAL_CONFIG_TRNG_PD;
 	writel(reg_v, reg);
-	devm_iounmap(dev, reg);
+	iounmap(reg);
+	return 0;
+}
+
+static int taurus_trng_init(struct taurus_trng_ctrl *t)
+{
+	int ret;
+
+	ret = taurus_trng_set_pd(t->dev, false);
+	if (ret)
+		return ret;
 
 	taurus_trng_reset_assert(t, TAURUS_RNG_SRST | TAURUS_RNG_CALI_SRST);
 	usleep_range(1000, 2000);
@@ -228,13 +252,13 @@ static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
 	struct taurus_trng_ctrl *trng = dev_get_drvdata(dev);
 	ssize_t ret = 0;
 
-	ret += sprintf(buf + ret, "Thor RNG running with:\n");
-	ret += sprintf(buf + ret, "Self-Test: %s\n",
-		       trng->is_self_test_en ? "enabled" : "disabled");
-	ret += sprintf(buf + ret, "LFSR Bypass: %s\n",
-		       trng->is_lfsr_bypass ? "enabled" : "disabled");
-	ret += sprintf(buf + ret, "Corrector Bypass: %s\n",
-		       trng->is_corrector_bypass ? "enabled" : "disabled");
+	ret += sysfs_emit_at(buf, ret, "Thor RNG running with:\n");
+	ret += sysfs_emit_at(buf, ret, "Self-Test: %s\n",
+			     trng->is_self_test_en ? "enabled" : "disabled");
+	ret += sysfs_emit_at(buf, ret, "LFSR Bypass: %s\n",
+			     trng->is_lfsr_bypass ? "enabled" : "disabled");
+	ret += sysfs_emit_at(buf, ret, "Corrector Bypass: %s\n",
+			     trng->is_corrector_bypass ? "enabled" : "disabled");
 
 	return ret;
 }
@@ -266,6 +290,8 @@ static int taurus_trng_data_get(struct taurus_trng_ctrl *trng, u32 *data)
 	while (i < TAURUS_MAX_POLL_CNT) {
 		if (TAURUS_OUT_READY & readl(trng->reg + TAURUS_RNG_RETURN0))
 			break;
+		cpu_relax();
+		cond_resched();
 		i++;
 	}
 
@@ -289,19 +315,16 @@ static ssize_t data_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
 {
 	struct taurus_trng_ctrl *trng = dev_get_drvdata(dev);
-	ssize_t cnt = 0;
 	int ret = 0;
 	u32 val = 0;
 
 	ret = taurus_trng_data_get(trng, &val);
 	if (ret < 0)
-		cnt += sprintf(buf + cnt, "trng data is not ready\n");
-	else
-		cnt += sprintf(buf + cnt, "trng data: %x\n", val);
+		return sysfs_emit(buf, "trng data is not ready\n");
 
-	return cnt;
+	return sysfs_emit(buf, "trng data: %x\n", val);
 }
-static DEVICE_ATTR_RO(data);
+static struct device_attribute dev_attr_data = __ATTR(data, 0400, data_show, NULL);
 
 static struct attribute *taurus_trng_attributes[] = {
 	&dev_attr_mode.attr,
@@ -389,22 +412,13 @@ static void taurus_trng_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct taurus_trng_ctrl *trng = dev_get_drvdata(dev);
-	void __iomem *reg;
-	u32 reg_v;
 
 	hwrng_unregister(&taurus_trng_hwrng);
 	sysfs_remove_group(&dev->kobj, &taurus_trng_attr_group);
 	writel(0, trng->reg + TAURUS_RNG_INT_EN);
 	devm_free_irq(dev, trng->irq, trng);
 
-	reg = devm_ioremap(dev, TAURUS_GLOBAL_CONFIG, 4);
-	if (!reg)
-		return;
-
-	reg_v = readl(reg);
-	reg_v |= TAURUS_GLOBAL_CONFIG_TRNG_PD;
-	writel(reg_v, reg);
-	devm_iounmap(dev, reg);
+	taurus_trng_set_pd(dev, true);
 
 	dev_info(dev, "Power down Thor RNG\n");
 }

@@ -3523,18 +3523,28 @@ static int te_parse_mac(const char *token, u8 mac[RTL_TE_HOSTPOL_ALEN])
 static int rtl_te_hostpol_show(struct seq_file *s, void *unused)
 {
 	struct rtl_te_flow *te = s->private;
+	struct rtl_te_hostpol *snap;
 	unsigned long flags;
-	unsigned int i;
+	unsigned int i, used, vmeters;
+
+	snap = kmalloc_array(RTL_TE_HOSTPOL_ENTRIES, sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
 
 	spin_lock_irqsave(&te->lock, flags);
+	used = te_hostpol_used(te);
+	vmeters = te_hostpol_vmeters_used(te);
+	memcpy(snap, te->hostpol, sizeof(te->hostpol));
+	spin_unlock_irqrestore(&te->lock, flags);
+
 	seq_printf(s, "hostpol: %u/%u entries, %u/%u vmeters\n",
-		   te_hostpol_used(te), RTL_TE_HOSTPOL_ENTRIES,
-		   te_hostpol_vmeters_used(te), RTL_TE_HOSTPOL_VMETERS);
+		   used, RTL_TE_HOSTPOL_ENTRIES,
+		   vmeters, RTL_TE_HOSTPOL_VMETERS);
 	seq_printf(s, "  reserved pol1 0x%02x..0x%02x, flow pol1 0..0x%02x\n",
 		   RTL_TE_HOSTPOL_SLOT_BASE, RTL_TE_HOSTPOL_SLOT_END,
 		   RTL_TE_FLOW_SLOT_COUNT - 1u);
 	for (i = 0; i < RTL_TE_HOSTPOL_ENTRIES; i++) {
-		const struct rtl_te_hostpol *h = &te->hostpol[i];
+		const struct rtl_te_hostpol *h = &snap[i];
 		const u8 *in_vm = &h->vmeter[RTL_TE_HOSTPOL_DIR_INGRESS];
 		const u8 *eg_vm = &h->vmeter[RTL_TE_HOSTPOL_DIR_EGRESS];
 
@@ -3556,7 +3566,7 @@ static int rtl_te_hostpol_show(struct seq_file *s, void *unused)
 			   h->last_delta[RTL_TE_HOSTPOL_DIR_INGRESS],
 			   h->last_delta[RTL_TE_HOSTPOL_DIR_EGRESS]);
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
+	kfree(snap);
 	return 0;
 }
 

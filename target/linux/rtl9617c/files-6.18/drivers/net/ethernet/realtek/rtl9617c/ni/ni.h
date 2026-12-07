@@ -317,6 +317,8 @@ struct rtl9617c_ni_port {
 struct rtl9617c_ni {
 	struct device *dev;
 	struct regmap *regs;
+	struct regmap *glb;
+	u32 reset_off;
 	void __iomem *reset;
 	void __iomem *fe_axi;
 	struct net_device *napi_dev;
@@ -359,6 +361,14 @@ struct rtl9617c_ni {
 	atomic_long_t tx_tso_pkts;
 	atomic_long_t tx_bounce_pkts;
 };
+
+static inline void rtl_ni_reset_rmw(struct rtl9617c_ni *ni, u32 clear, u32 set)
+{
+	if (ni->glb)
+		regmap_update_bits(ni->glb, ni->reset_off, clear | set, set);
+	else
+		writel((readl(ni->reset) & ~clear) | set, ni->reset);
+}
 
 static inline u32 rtl_ni_read(struct rtl9617c_ni *ni, unsigned int reg)
 {

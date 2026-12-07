@@ -39,7 +39,7 @@ static int rtl_omci_session_key(void *context,
 	for (i = 0; i < 8; i++) { message[i] = serial[i]; message[i + 8] = tag[i]; }
 	for (i = 0; i < 8; i++) message[i + 16] = "SessionK"[i];
 	ret = cmac(context, msk, message, 24, result);
-	for (i = 0; i < 16; i++) msk[i] = 0;
+	memzero_explicit(msk, sizeof(msk));
 	return ret;
 }
 

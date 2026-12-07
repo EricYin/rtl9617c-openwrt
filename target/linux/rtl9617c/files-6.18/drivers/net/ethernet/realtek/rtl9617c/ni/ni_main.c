@@ -6,6 +6,7 @@
 #include <linux/etherdevice.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
@@ -766,11 +767,32 @@ static int rtl_ni_probe(struct platform_device *pdev)
 			PTR_ERR(ni->qm.axi));
 		return PTR_ERR(ni->qm.axi);
 	}
-	ni->reset = devm_platform_ioremap_resource_byname(pdev, "reset");
-	if (IS_ERR(ni->reset)) {
-		dev_err(dev, "ioremap reset failed: %ld\n",
-			PTR_ERR(ni->reset));
-		return PTR_ERR(ni->reset);
+	{
+		struct resource *rst_res;
+
+		rst_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "reset");
+		if (!rst_res)
+			return -EINVAL;
+		if (((rst_res->start >> 32) == 0 || (rst_res->start >> 32) == 4) &&
+		    (rst_res->start & 0xffffffffULL) >= RTL_GLOBAL_BASE_PHYS &&
+		    (rst_res->start & 0xffffffffULL) < RTL_GLOBAL_BASE_PHYS + 0x1000ULL) {
+			struct regmap *glb;
+
+			glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+			if (!IS_ERR(glb)) {
+				ni->glb = glb;
+				ni->reset_off = (u32)((rst_res->start & 0xffffffffULL) -
+						      RTL_GLOBAL_BASE_PHYS);
+			}
+		}
+		if (!ni->glb) {
+			ni->reset = devm_platform_ioremap_resource_byname(pdev, "reset");
+			if (IS_ERR(ni->reset)) {
+				dev_err(dev, "ioremap reset failed: %ld\n",
+					PTR_ERR(ni->reset));
+				return PTR_ERR(ni->reset);
+			}
+		}
 	}
 	if (IS_ENABLED(CONFIG_RTL9617C_FE)) {
 		ni->fe_axi = devm_platform_ioremap_resource_byname(pdev, "fe-axi");

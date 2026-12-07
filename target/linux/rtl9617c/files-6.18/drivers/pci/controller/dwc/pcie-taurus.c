@@ -9,6 +9,7 @@
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -69,6 +70,7 @@ struct taurus_pcie {
 	int irq_affinity;
 
 	raw_spinlock_t intr_lock;
+	struct mutex serdes_lock;
 	struct irq_domain *intx_domain;
 };
 
@@ -211,26 +213,6 @@ static ssize_t taurus_pcie_device_reset_store(struct device *dev,
 	return count;
 }
 
-static void taurus_pcie_serdes_switch_oobs(void __iomem *phy_base)
-{
-	writel(0xf75a, phy_base + 0x0034);
-	usleep_range(10, 20);
-	writel(0xf75a, phy_base + 0x0134);
-	usleep_range(10, 20);
-	writel(0x4500, phy_base + 0x00bc);
-	usleep_range(10, 20);
-	writel(0x3d00, phy_base + 0x01bc);
-	usleep_range(10, 20);
-	writel(0x0011, phy_base + 0x006c);
-	usleep_range(10, 20);
-	writel(0x0011, phy_base + 0x016c);
-	usleep_range(10, 20);
-	writel(0x01a4, phy_base + 0x0040);
-	usleep_range(10, 20);
-	writel(0x01a4, phy_base + 0x0140);
-	usleep_range(10, 20);
-}
-
 static DEVICE_ATTR(device_reset, 0200, NULL,
 		   taurus_pcie_device_reset_store);
 
@@ -244,15 +226,21 @@ static ssize_t taurus_pcie_serdes_phy_show(struct device *dev,
 	unsigned int lane, addr;
 	u32 val;
 
+	mutex_lock(&pcie->serdes_lock);
+
 	len += sysfs_emit_at(buf, len, "PCIe PHY ver: %s\n",
 			     pcie->serdes_cfg_ver);
 
 	for (lane = 0; lane < pcie->lanes; lane++) {
+		resource_size_t lane_off = (resource_size_t)lane * SERDES_LANE_STRIDE;
+
+		if (lane_off + (0x34 + 0x40 + 1) * sizeof(u32) > pcie->serdes_size)
+			break;
+
 		len += sysfs_emit_at(buf, len, "lane [%u]\n", lane);
 		len += sysfs_emit_at(buf, len, "Gen 1:  \tGen 2:\n");
 
-		phy_base = pcie->serdes_base + lane * SERDES_LANE_STRIDE;
-		taurus_pcie_serdes_switch_oobs(phy_base);
+		phy_base = pcie->serdes_base + lane_off;
 		len += sysfs_emit_at(buf, len, "Page 0  \tPage 0\n");
 		for (addr = 0; addr <= 0x1f; addr++) {
 			val = readl(phy_base + addr * 4) & 0xffff;
@@ -273,6 +261,8 @@ static ssize_t taurus_pcie_serdes_phy_show(struct device *dev,
 		}
 		len += sysfs_emit_at(buf, len, "\n");
 	}
+
+	mutex_unlock(&pcie->serdes_lock);
 
 	return len;
 }
@@ -801,6 +791,7 @@ static int taurus_pcie_host_reset(struct taurus_pcie *pcie)
 	struct dw_pcie *pci = pcie->pci;
 	int ret;
 
+	mutex_lock(&pcie->serdes_lock);
 	taurus_pcie_perst_assert(pcie);
 
 	reset_control_assert(pcie->core_reset);
@@ -813,7 +804,7 @@ static int taurus_pcie_host_reset(struct taurus_pcie *pcie)
 
 	ret = taurus_pcie_phy_power_on(pcie);
 	if (ret)
-		return ret;
+		goto out_unlock;
 	usleep_range(1000, 2000);
 
 	reset_control_deassert(pcie->phy_reset);
@@ -827,7 +818,7 @@ static int taurus_pcie_host_reset(struct taurus_pcie *pcie)
 	} else {
 		ret = taurus_pcie_serdes_calibrate(pcie);
 		if (ret)
-			return ret;
+			goto out_unlock;
 	}
 
 	if (!taurus_pcie_serdes_wait_ber(pcie))
@@ -836,7 +827,9 @@ static int taurus_pcie_host_reset(struct taurus_pcie *pcie)
 	msleep(PCIE_T_PVPERL_MS);
 	taurus_pcie_perst_deassert(pcie);
 
-	return 0;
+out_unlock:
+	mutex_unlock(&pcie->serdes_lock);
+	return ret;
 }
 
 static int taurus_pcie_atu_write_ctrl(struct taurus_pcie *pcie, u32 idx,
@@ -1027,6 +1020,9 @@ static irqreturn_t taurus_pcie_irq_handler(int irq, void *arg)
 	if (!val)
 		return IRQ_NONE;
 
+	/* Ack latched status bits before dispatching so new MSIs aren't lost. */
+	taurus_pcie_writel(pcie, val, PCIE_GLBL_INTERRUPT_0);
+
 	if ((val & INT_MSI_CTR_INT) && pp->irq_domain)
 		dw_handle_msi_irq(pp);
 
@@ -1048,8 +1044,6 @@ static irqreturn_t taurus_pcie_irq_handler(int irq, void *arg)
 		taurus_pcie_writel(pcie, PCIE_LINK_DOWN_RST,
 				    PCIE_GLBL_CORE_CONFIG_REG);
 	}
-
-	taurus_pcie_writel(pcie, val, PCIE_GLBL_INTERRUPT_0);
 
 	return IRQ_HANDLED;
 }
@@ -1395,6 +1389,7 @@ static int taurus_pcie_probe(struct platform_device *pdev)
 	pci->ops = &taurus_pcie_ops;
 	pcie->pci = pci;
 	raw_spin_lock_init(&pcie->intr_lock);
+	mutex_init(&pcie->serdes_lock);
 	platform_set_drvdata(pdev, pcie);
 
 	clk = devm_clk_get_enabled(dev, NULL);

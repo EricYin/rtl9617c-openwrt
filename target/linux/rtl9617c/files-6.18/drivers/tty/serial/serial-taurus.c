@@ -54,6 +54,7 @@
 #define TAURUS_INT_TX_OVERRUN	BIT(0)
 
 #define PORT_TAURUS	199
+#define TAURUS_UART_TX_TIMEOUT_US	100000U
 
 struct taurus_uart_port {
 	struct uart_port uart;
@@ -86,6 +87,17 @@ static unsigned int taurus_uart_get_mctrl(struct uart_port *port)
 	return TIOCM_CTS | TIOCM_DSR | TIOCM_CD;
 }
 
+static void taurus_uart_wait_tx_empty(struct uart_port *port)
+{
+	unsigned int tries = TAURUS_UART_TX_TIMEOUT_US;
+
+	while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY)) {
+		if (!tries--)
+			break;
+		udelay(1);
+	}
+}
+
 static void taurus_uart_stop_tx(struct uart_port *port)
 {
 	unsigned int temp;
@@ -96,8 +108,7 @@ static void taurus_uart_stop_tx(struct uart_port *port)
 	writel(temp & ~TAURUS_CFG_TX_EN, port->membase + TAURUS_UINT_EN);
 
 	if (cp->en_gpio) {
-		while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-			;
+		taurus_uart_wait_tx_empty(port);
 		udelay(cp->en_iodelay);
 
 		gpiod_set_value(cp->en_gpio, 0);
@@ -338,12 +349,10 @@ static void taurus_uart_poll_put_char(struct uart_port *port, unsigned char c)
 	unsigned int ie = readl(port->membase + TAURUS_UINT_EN);
 
 	writel(0, port->membase + TAURUS_UINT_EN);
-	while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-		;
+	taurus_uart_wait_tx_empty(port);
 
 	writel(c, port->membase + TAURUS_UTX_DATA);
-	while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-		;
+	taurus_uart_wait_tx_empty(port);
 
 	writel(ie, port->membase + TAURUS_UINT_EN);
 }
@@ -481,14 +490,12 @@ static void taurus_console_write(struct console *co, const char *s,
 	taurus_uart_stop_tx(port);
 
 	for (i = 0; i < count; i++) {
-		while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-			udelay(1);
+		taurus_uart_wait_tx_empty(port);
 
 		writel(*s, port->membase + TAURUS_UTX_DATA);
 
 		if (*s++ == '\n') {
-			while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-				udelay(1);
+			taurus_uart_wait_tx_empty(port);
 			writel('\r', port->membase + TAURUS_UTX_DATA);
 		}
 	}
@@ -536,8 +543,7 @@ static struct console taurus_console = {
 
 static void taurus_uart_putc(struct uart_port *port, unsigned char c)
 {
-	while (!(readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY))
-		udelay(10);
+	taurus_uart_wait_tx_empty(port);
 
 	writel(c, port->membase + TAURUS_UTX_DATA);
 }

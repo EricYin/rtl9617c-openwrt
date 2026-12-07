@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/reset-controller.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -11,9 +13,13 @@
 #define TAURUS_RESET_BANKS	1
 #define TAURUS_RESET_BANK_SZ	32
 #define TAURUS_RESET_REG_OFF	0x0
+#define TAURUS_GLOBAL_BASE	0xf4320000UL
+#define TAURUS_GLOBAL_SIZE	0x1000UL
 
 struct taurus_reset_data {
 	spinlock_t lock;
+	struct regmap *glb;
+	u32 reg_off;
 	void __iomem *iobase;
 	struct reset_controller_dev rcdev;
 };
@@ -28,8 +34,13 @@ static int taurus_reset_assert(struct reset_controller_dev *rcdev,
 	int offset = id % TAURUS_RESET_BANK_SZ;
 	unsigned long flags;
 	u32 reg;
-	void __iomem *addr = data->iobase + TAURUS_RESET_REG_OFF + bank;
+	void __iomem *addr;
 
+	if (data->glb)
+		return regmap_update_bits(data->glb, data->reg_off + bank * 4,
+					  BIT(offset), BIT(offset));
+
+	addr = data->iobase + TAURUS_RESET_REG_OFF + bank * 4;
 	spin_lock_irqsave(&data->lock, flags);
 	reg = readl(addr);
 	writel(reg | BIT(offset), addr);
@@ -48,8 +59,13 @@ static int taurus_reset_deassert(struct reset_controller_dev *rcdev,
 	int offset = id % TAURUS_RESET_BANK_SZ;
 	unsigned long flags;
 	u32 reg;
-	void __iomem *addr = data->iobase + TAURUS_RESET_REG_OFF + bank;
+	void __iomem *addr;
 
+	if (data->glb)
+		return regmap_update_bits(data->glb, data->reg_off + bank * 4,
+					  BIT(offset), 0);
+
+	addr = data->iobase + TAURUS_RESET_REG_OFF + bank * 4;
 	spin_lock_irqsave(&data->lock, flags);
 	reg = readl(addr);
 	writel(reg & ~BIT(offset), addr);
@@ -66,10 +82,18 @@ static int taurus_reset_status(struct reset_controller_dev *rcdev,
 						       rcdev);
 	int bank = id / TAURUS_RESET_BANK_SZ;
 	int offset = id % TAURUS_RESET_BANK_SZ;
-	u32 reg;
+	u32 reg = 0;
 
-	reg = readl(data->iobase + TAURUS_RESET_REG_OFF + bank);
-	return (reg & BIT(offset));
+	if (data->glb) {
+		int ret = regmap_read(data->glb, data->reg_off + bank * 4, &reg);
+
+		if (ret)
+			return ret;
+		return !!(reg & BIT(offset));
+	}
+
+	reg = readl(data->iobase + TAURUS_RESET_REG_OFF + bank * 4);
+	return !!(reg & BIT(offset));
 }
 
 static const struct reset_control_ops taurus_reset_ops = {
@@ -91,9 +115,25 @@ static int taurus_reset_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	data->iobase = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR(data->iobase))
-		return PTR_ERR(data->iobase);
+	if (!res)
+		return -EINVAL;
+
+	if (res->start >= TAURUS_GLOBAL_BASE &&
+	    res->start < TAURUS_GLOBAL_BASE + TAURUS_GLOBAL_SIZE) {
+		struct regmap *glb;
+
+		glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+		if (!IS_ERR(glb)) {
+			data->glb = glb;
+			data->reg_off = (u32)(res->start - TAURUS_GLOBAL_BASE);
+		}
+	}
+
+	if (!data->glb) {
+		data->iobase = devm_ioremap_resource(&pdev->dev, res);
+		if (IS_ERR(data->iobase))
+			return PTR_ERR(data->iobase);
+	}
 
 	spin_lock_init(&data->lock);
 

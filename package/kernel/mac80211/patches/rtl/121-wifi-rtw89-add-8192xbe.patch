@@ -58,7 +58,7 @@ new file mode 100644
 index 0000000..9288806
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
-@@ -0,0 +1,3091 @@
+@@ -0,0 +1,3095 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* Copyright(c) 2019-2022  Realtek Corporation
 + */
@@ -1689,6 +1689,8 @@ index 0000000..9288806
 +
 +	rtw8192xb_bb_macid_ctrl_init(rtwdev, RTW89_PHY_0);
 +	rtw8192xb_bb_gpio_init(rtwdev);
++	rtw89_phy_write32_mask(rtwdev, 0x0624, 0x3f, 0xf);
++	rtw89_phy_write32_mask(rtwdev, 0x0608, 0x3f00, 0x9);
 +
 +	gain->offset_base[RTW89_PHY_0] =
 +		rtw89_phy_read32_mask(rtwdev, R_RPL_BIAS_COMP, B_RPL_BIAS_COMP_MASK);
@@ -1725,7 +1727,7 @@ index 0000000..9288806
 +				      B_PD_ARBITER_OFF, 0x1, phy_idx);
 +	}
 +
-+	if (rtw89_is_ap_fw(rtwdev) && rtw8192xb_is_efem(rtwdev)) {
++	if (rtw89_is_ap_fw(rtwdev)) {
 +		u32 lf = chan->band_width == RTW89_CHANNEL_WIDTH_40 ? 12 : 2;
 +		bool mask5m = chan->band_width == RTW89_CHANNEL_WIDTH_40;
 +		bool lower = chan->primary_channel < chan->channel;
@@ -1879,6 +1881,7 @@ index 0000000..9288806
 +	rtw8192xb_dpk_init(rtwdev);
 +	rtw8192xb_txgapk_init(rtwdev);
 +	rtw8192xb_op5k_init(rtwdev);
++	rtw8192xb_lck_init(rtwdev);
 +
 +	rtw8192xb_rfk_rck(rtwdev);
 +	rtw8192xb_rfk_dack(rtwdev);
@@ -1917,6 +1920,7 @@ index 0000000..9288806
 +	rtw8192xb_dpk_track(rtwdev);
 +	rtw8192xb_tssi_track(rtwdev);
 +	rtw8192xb_op5k_track(rtwdev);
++	rtw8192xb_lck_track(rtwdev);
 +}
 +
 +static u32 rtw8192xb_bb_cal_txpwr_ref(struct rtw89_dev *rtwdev,
@@ -2374,7 +2378,7 @@ index 0000000..9288806
 +static void rtw8192xb_ctrl_nbtg_bt_tx(struct rtw89_dev *rtwdev, bool en,
 +				     enum rtw89_phy_idx phy_idx)
 +{
-+	if (rtw89_is_ap_fw(rtwdev) && rtw8192xb_is_efem(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev))
 +		return;
 +
 +	if (en) {
@@ -2525,7 +2529,7 @@ index 0000000..9288806
 +static void rtw8192xb_ctrl_btg_bt_rx(struct rtw89_dev *rtwdev, bool en,
 +				    enum rtw89_phy_idx phy_idx)
 +{
-+	if (rtw89_is_ap_fw(rtwdev) && rtw8192xb_is_efem(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev))
 +		return;
 +
 +	if (en) {

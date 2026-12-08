@@ -234,11 +234,12 @@ static int wifi_event(struct notifier_block *notifier, unsigned long event,
 		      void *ptr)
 {
 	struct net_device *netdev = netdev_notifier_info_to_dev(ptr);
+	struct device *ni = READ_ONCE(wifi_ni);
 	struct rtl_wifi_port *port;
 	bool supported;
 	int ret;
 
-	if (!wifi_ni || !netdev->ieee80211_ptr)
+	if (!ni || !netdev->ieee80211_ptr)
 		return NOTIFY_DONE;
 	supported = netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
 		    netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION;
@@ -249,7 +250,7 @@ static int wifi_event(struct notifier_block *notifier, unsigned long event,
 			wifi_del(port);
 		if (event == NETDEV_UNREGISTER ||
 		    (event == NETDEV_UP && !wifi_port(netdev)))
-			rtl9617c_ni_fe_remove_port(wifi_ni, netdev);
+			rtl9617c_ni_fe_remove_port(ni, netdev);
 	} else if (supported && (event == NETDEV_REGISTER || event == NETDEV_UP)) {
 		ret = wifi_add(netdev);
 		if (ret)
@@ -273,8 +274,11 @@ int rtl_wifi_start(struct device *ni)
 			return ret;
 		wifi_registered = true;
 	}
-	if (ni)
-		wifi_ni = ni;
+	if (ni) {
+		rtnl_lock();
+		WRITE_ONCE(wifi_ni, ni);
+		rtnl_unlock();
+	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(rtl_wifi_start);
@@ -282,15 +286,22 @@ EXPORT_SYMBOL_GPL(rtl_wifi_start);
 void rtl_wifi_stop(void)
 {
 	struct rtl_wifi_port *port, *next;
+	struct device *ni;
 
 	if (wifi_registered) {
 		unregister_netdevice_notifier(&wifi_notifier);
 		wifi_registered = false;
 	}
 	rtnl_lock();
-	list_for_each_entry_safe(port, next, &wifi_ports, list)
+	ni = READ_ONCE(wifi_ni);
+	list_for_each_entry_safe(port, next, &wifi_ports, list) {
+		struct net_device *netdev = port->endpoint.netdev;
+
 		wifi_del(port);
-	wifi_ni = NULL;
+		if (ni && netdev)
+			rtl9617c_ni_fe_remove_port(ni, netdev);
+	}
+	WRITE_ONCE(wifi_ni, NULL);
 	rtnl_unlock();
 }
 EXPORT_SYMBOL_GPL(rtl_wifi_stop);
@@ -298,26 +309,32 @@ EXPORT_SYMBOL_GPL(rtl_wifi_stop);
 int rtl9617c_wifi_setup_tc(struct net_device *netdev, enum tc_setup_type type,
 			   void *data)
 {
-	if (!wifi_ni)
+	struct device *ni = READ_ONCE(wifi_ni);
+
+	if (!ni)
 		return -ENODEV;
-	return rtl9617c_ni_fe_setup_tc(wifi_ni, netdev, type, data);
+	return rtl9617c_ni_fe_setup_tc(ni, netdev, type, data);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_wifi_setup_tc);
 
 int rtl9617c_wifi_peer_route(struct net_device *netdev, const u8 *address,
 			     unsigned int destination)
 {
-	if (!wifi_ni)
+	struct device *ni = READ_ONCE(wifi_ni);
+
+	if (!ni)
 		return -ENODEV;
-	return rtl9617c_ni_wifi_peer_route(wifi_ni, netdev, address, destination);
+	return rtl9617c_ni_wifi_peer_route(ni, netdev, address, destination);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_wifi_peer_route);
 
 int rtl9617c_wifi_id(struct net_device *netdev)
 {
-	if (!wifi_ni)
+	struct device *ni = READ_ONCE(wifi_ni);
+
+	if (!ni)
 		return -ENODEV;
-	return rtl9617c_ni_wifi_id(wifi_ni, netdev);
+	return rtl9617c_ni_wifi_id(ni, netdev);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_wifi_id);
 

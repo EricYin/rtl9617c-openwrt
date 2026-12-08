@@ -25,6 +25,7 @@
 #include <linux/bitmap.h>
 #include <linux/bits.h>
 #include <linux/device.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -530,6 +531,7 @@ struct rtl_te_flow {
 	 */
 	struct rtl_te_hostpol hostpol[RTL_TE_HOSTPOL_ENTRIES];
 	/* L3TE POL2 64-slot (32 bidirectional groups) hardware audit MIBs. */
+	struct mutex audit_ctl_lock;
 	bool audit_enabled;
 	bool audit_pol2_cfg;
 	bool audit_pol1_dummy;

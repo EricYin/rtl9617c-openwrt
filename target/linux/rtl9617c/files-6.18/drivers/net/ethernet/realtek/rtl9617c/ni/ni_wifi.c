@@ -239,12 +239,15 @@ u32 rtl9617c_ni_wifi_vp_read(struct device *dev, unsigned int slot)
 {
 	struct rtl9617c_ni *ni = dev_get_drvdata(dev);
 	struct rtl_ni_wifi_radio *radio;
+	u32 val = 0;
 
 	if (slot >= RTL_NI_WIFI_RADIOS)
 		return 0;
+	mutex_lock(&ni->lock);
 	radio = &ni->wifi_radio[slot];
-	if (!radio->active)
-		return 0;
-	return rtl_ni_dma_wifi_vp_reg_read(ni, radio->vp);
+	if (radio->active)
+		val = rtl_ni_dma_wifi_vp_reg_read(ni, radio->vp);
+	mutex_unlock(&ni->lock);
+	return val;
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_vp_read);

@@ -1726,11 +1726,14 @@ int rtl_te_audit_set_enabled(struct rtl_te_flow *te, bool enable)
 		return -EINVAL;
 
 	mutex_lock(&te->audit_ctl_lock);
+	was_enabled = READ_ONCE(te->audit_enabled);
 	if (enable) {
 		ret = te_audit_program_pol2(te);
 		if (!ret) {
-			/* Drain stale hardware MIB counts without polluting stats. */
-			te_audit_mib_sample_groups(te, true, true);
+			if (!was_enabled) {
+				/* Drain stale hardware MIB counts only on false -> true transition. */
+				te_audit_mib_sample_groups(te, true, true);
+			}
 			spin_lock_irqsave(&te->lock, flags);
 			WRITE_ONCE(te->audit_enabled, true);
 			spin_unlock_irqrestore(&te->lock, flags);
@@ -1776,6 +1779,7 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 	    dl_kbps > L3TE_POL_RATE_MAX_KBPS)
 		return -EINVAL;
 
+	mutex_lock(&te->audit_ctl_lock);
 	spin_lock_irqsave(&te->lock, flags);
 	ret = te_group_depth_ready(te);
 	if (!ret)
@@ -1800,6 +1804,7 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 		}
 	}
 	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 
@@ -1812,10 +1817,13 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->audit_ctl_lock);
 	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-		if (!te->audit[g].ul_kbps && !te->audit[g].dl_kbps)
+		spin_lock_irqsave(&te->lock, flags);
+		if (!te->audit[g].ul_kbps && !te->audit[g].dl_kbps) {
+			spin_unlock_irqrestore(&te->lock, flags);
 			continue;
+		}
 		if (!test_bit(g, te->group_slots)) {
 			int r = te_audit_program_slot_locked(te, g, 0);
 			if (!ret && r)
@@ -1830,9 +1838,13 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 		}
 		te->audit[g].ul_kbps = 0;
 		te->audit[g].dl_kbps = 0;
+		spin_unlock_irqrestore(&te->lock, flags);
+		cond_resched();
 	}
+	spin_lock_irqsave(&te->lock, flags);
 	te_audit_sync_bank_cfg_locked(te);
 	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 

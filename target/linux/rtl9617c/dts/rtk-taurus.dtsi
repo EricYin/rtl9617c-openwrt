@@ -106,10 +106,15 @@
 			thermal-sensors = <&cpu_thermal>;
 
 			trips {
-				cpu_passive: cpu-passive {
+				/*
+				 * Fixed 0.92 V CPU rail: passive cpufreq throttling is
+				 * intentionally omitted (see target/linux/rtl9617c/README.md).
+				 * Mark 105 C as a non-throttling "hot" warning trip.
+				 */
+				cpu_hot: cpu-hot {
 					temperature = <105000>;
 					hysteresis = <5000>;
-					type = "passive";
+					type = "hot";
 				};
 				cpu_crit: cpu-crit {
 					temperature = <120000>;

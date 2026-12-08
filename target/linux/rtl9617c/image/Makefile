@@ -19,7 +19,6 @@ define Device/Default
 	      pad-rootfs | append-metadata
 endef
 
-
 # Core RTL9617C platform packages (PON/PE hardware control & IPTV multicast proxy).
 # Optional LuCI apps, themes, translations, debug tools, and proxy kmods belong in .config.
 RTL9617C_COMMON_PACKAGES := \
@@ -65,13 +64,9 @@ define Device/tianyi_tyfza1_2p5g
   DEVICE_VENDOR := Tianyi
   DEVICE_MODEL := TYFZA1
   DEVICE_VARIANT := 2.5G
-  SUPPORTED_DEVICES += tianyi,tyfza1-2p5g
+  SUPPORTED_DEVICES := tianyi,tyfza1-2p5g
   DEVICE_DTS := rtl9617c-tianyi-tyfza1-2p5g
-  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
-	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
-	kmod-rtl9617c-wfo \
-	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
-	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES) $(RTL9617C_FXS_PACKAGES)
 endef
 TARGET_DEVICES += tianyi_tyfza1_2p5g
 
@@ -79,13 +74,9 @@ define Device/tianyi_tyfza1_4ge
   DEVICE_VENDOR := Tianyi
   DEVICE_MODEL := TYFZA1
   DEVICE_VARIANT := 4GE
-  SUPPORTED_DEVICES += tianyi,tyfza1-4ge
+  SUPPORTED_DEVICES := tianyi,tyfza1-4ge
   DEVICE_DTS := rtl9617c-tianyi-tyfza1-4ge
-  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
-	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
-	kmod-rtl9617c-wfo \
-	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
-	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES) $(RTL9617C_FXS_PACKAGES)
 endef
 TARGET_DEVICES += tianyi_tyfza1_4ge
 
@@ -93,13 +84,9 @@ define Device/tianyi_tyfza1_2p5g_asic
   DEVICE_VENDOR := Tianyi
   DEVICE_MODEL := TYFZA1
   DEVICE_VARIANT := 2.5G ASIC
-  SUPPORTED_DEVICES += tianyi,tyfza1-2p5g-asic
+  SUPPORTED_DEVICES := tianyi,tyfza1-2p5g-asic
   DEVICE_DTS := rtl9617c-tianyi-tyfza1-2p5g-asic
-  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
-	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
-	kmod-rtl9617c-wfo \
-	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
-	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES) $(RTL9617C_FXS_PACKAGES)
 endef
 TARGET_DEVICES += tianyi_tyfza1_2p5g_asic
 
@@ -107,13 +94,9 @@ define Device/tianyi_tyfza1_4ge_asic
   DEVICE_VENDOR := Tianyi
   DEVICE_MODEL := TYFZA1
   DEVICE_VARIANT := 4GE ASIC
-  SUPPORTED_DEVICES += tianyi,tyfza1-4ge-asic
+  SUPPORTED_DEVICES := tianyi,tyfza1-4ge-asic
   DEVICE_DTS := rtl9617c-tianyi-tyfza1-4ge-asic
-  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
-	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
-	kmod-rtl9617c-wfo \
-	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
-	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES) $(RTL9617C_FXS_PACKAGES)
 endef
 TARGET_DEVICES += tianyi_tyfza1_4ge_asic
 

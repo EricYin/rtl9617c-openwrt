@@ -101,7 +101,6 @@
 
 	thermal-zones {
 		cpu-thermal {
-			polling-delay-passive = <500>;
 			polling-delay = <3000>;
 			thermal-sensors = <&cpu_thermal>;
 

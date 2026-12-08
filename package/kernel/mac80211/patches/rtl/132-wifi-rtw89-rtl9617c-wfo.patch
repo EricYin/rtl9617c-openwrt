@@ -604,7 +604,7 @@
  	default:
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -0,0 +1,1883 @@
+@@ -0,0 +1,1892 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -612,9 +612,11 @@
 + */
 +#include <linux/debugfs.h>
 +#include <linux/etherdevice.h>
++#include <linux/interrupt.h>
 +#include <linux/list.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/pci.h>
 +#include <linux/rcupdate.h>
 +#include <linux/seq_file.h>
 +#include <linux/skbuff.h>
@@ -837,11 +839,18 @@
 +	struct rtw89_dev *rtwdev = wfo->rtwdev;
 +	struct rtw89_pci *rtwpci = (struct rtw89_pci *)rtwdev->priv;
 +	unsigned long flags;
++	bool was_running;
 +
 +	spin_lock_irqsave(&rtwpci->irq_lock, flags);
++	was_running = rtwpci->running;
++	rtwpci->running = false;
 +	rtw89_chip_disable_intr(rtwdev, rtwpci);
 +	spin_unlock_irqrestore(&rtwpci->irq_lock, flags);
++	synchronize_irq(rtwpci->pdev->irq);
 +	napi_synchronize(&rtwdev->napi);
++	spin_lock_irqsave(&rtwpci->irq_lock, flags);
++	rtwpci->running = was_running;
++	spin_unlock_irqrestore(&rtwpci->irq_lock, flags);
 +}
 +
 +static void rtw89_wfo_restore_host_rings(struct rtw89_dev *rtwdev)

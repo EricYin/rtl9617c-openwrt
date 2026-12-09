@@ -7,11 +7,19 @@ GPIO routing, and per-RFE parameter and TX power tables for RTL8852C.
 
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
-diff --git a/drivers/net/wireless/realtek/rtw89/rtw8852c.c b/drivers/net/wireless/realtek/rtw89/rtw8852c.c
-index 8082188..10f20a6 100644
---- a/drivers/net/wireless/realtek/rtw89/rtw8852c.c
-+++ b/drivers/net/wireless/realtek/rtw89/rtw8852c.c
-@@ -12,6 +12,9 @@
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
+@@ -5,6 +5,7 @@
+ #include "chan.h"
+ #include "coex.h"
+ #include "debug.h"
++#include "efuse.h"
+ #include "fw.h"
+ #include "mac.h"
+ #include "phy.h"
+@@ -12,6 +13,9 @@
  #include "rtw8852c.h"
  #include "rtw8852c_rfk.h"
  #include "rtw8852c_table.h"
@@ -21,7 +29,7 @@ index 8082188..10f20a6 100644
  #include "sar.h"
  #include "util.h"
  
-@@ -19,6 +21,9 @@
+@@ -19,6 +23,9 @@
  #define RTW8852C_FW_BASENAME "rtw89/rtw8852c_fw"
  #define RTW8852C_MODULE_FIRMWARE \
  	RTW89_GEN_MODULE_FWNAME(RTW8852C_FW_BASENAME, RTW8852C_FW_FORMAT_MAX)
@@ -31,7 +39,7 @@ index 8082188..10f20a6 100644
  
  static const struct rtw89_hfc_ch_cfg rtw8852c_hfc_chcfg_pcie[] = {
  	{13, 1614, grp_0}, /* ACH 0 */
-@@ -93,6 +98,63 @@ static const struct rtw89_hfc_param_ini rtw8852c_hfc_param_ini_usb[] = {
+@@ -93,6 +100,63 @@ static const struct rtw89_hfc_param_ini
  	[RTW89_QTA_INVALID] = {NULL},
  };
  
@@ -95,7 +103,7 @@ index 8082188..10f20a6 100644
  static const struct rtw89_dle_mem rtw8852c_dle_mem_pcie[] = {
  	[RTW89_QTA_SCC] = {RTW89_QTA_SCC, &rtw89_mac_size.wde_size19,
  			   &rtw89_mac_size.ple_size19, &rtw89_mac_size.wde_qt18,
-@@ -331,7 +393,7 @@ static int rtw8852c_pwr_on_func(struct rtw89_dev *rtwdev)
+@@ -331,7 +395,7 @@ static int rtw8852c_pwr_on_func(struct r
  
  	val32 = rtw89_read32_mask(rtwdev, R_AX_SYS_STATUS1, B_AX_PAD_HCI_SEL_V2_MASK);
  	if (val32 == MAC_AX_HCI_SEL_PCIE_USB ||
@@ -104,7 +112,7 @@ index 8082188..10f20a6 100644
  		rtw89_write32_set(rtwdev, R_AX_LDO_AON_CTRL0, B_AX_PD_REGU_L);
  
  	rtw89_write32_clr(rtwdev, R_AX_SYS_PW_CTRL, B_AX_AFSM_WLSUS_EN |
-@@ -345,7 +407,7 @@ static int rtw8852c_pwr_on_func(struct rtw89_dev *rtwdev)
+@@ -345,7 +409,7 @@ static int rtw8852c_pwr_on_func(struct r
  			   B_AX_OCP_L1_MASK, 0x7);
  
  	ret = read_poll_timeout(rtw89_read32, val32, val32 & B_AX_RDY_SYSPWR,
@@ -113,7 +121,7 @@ index 8082188..10f20a6 100644
  	if (ret)
  		return ret;
  
-@@ -353,7 +415,7 @@ static int rtw8852c_pwr_on_func(struct rtw89_dev *rtwdev)
+@@ -353,7 +417,7 @@ static int rtw8852c_pwr_on_func(struct r
  	rtw89_write32_set(rtwdev, R_AX_SYS_PW_CTRL, B_AX_APFN_ONMAC);
  
  	ret = read_poll_timeout(rtw89_read32, val32, !(val32 & B_AX_APFN_ONMAC),
@@ -122,22 +130,52 @@ index 8082188..10f20a6 100644
  	if (ret)
  		return ret;
  
-@@ -447,6 +509,14 @@ static int rtw8852c_pwr_on_func(struct rtw89_dev *rtwdev)
+@@ -425,10 +489,16 @@ static int rtw8852c_pwr_on_func(struct r
+ 	rtw89_write32_clr(rtwdev, R_AX_SYS_ISO_CTRL, B_AX_PWC_EV2EF_B14);
+ 	rtw89_write32_clr(rtwdev, R_AX_PMC_DBG_CTRL2, B_AX_SYSON_DIS_PMCR_AX_WRMSK);
+ 
+-	if (rtwdev->hci.type == RTW89_HCI_TYPE_PCIE)
+-		rtw89_write32_set(rtwdev, R_AX_GPIO0_15_EECS_EESK_LED1_PULL_LOW_EN,
+-				  B_AX_EECS_PULL_LOW_EN | B_AX_EESK_PULL_LOW_EN |
+-				  B_AX_LED1_PULL_LOW_EN);
++	if (rtwdev->hci.type == RTW89_HCI_TYPE_PCIE) {
++		val32 = B_AX_EECS_PULL_LOW_EN | B_AX_EESK_PULL_LOW_EN |
++			B_AX_LED1_PULL_LOW_EN;
++		if (rtw89_is_ap_fw(rtwdev))
++			val32 |= B_AX_GPIO3_PULL_LOW_EN |
++				 B_AX_GPIO6_PULL_LOW_EN;
++		rtw89_write32_set(rtwdev,
++				  R_AX_GPIO0_15_EECS_EESK_LED1_PULL_LOW_EN,
++				  val32);
++	}
+ 
+ 	rtw89_write32_set(rtwdev, R_AX_DMAC_FUNC_EN,
+ 			  B_AX_MAC_FUNC_EN | B_AX_DMAC_FUNC_EN | B_AX_MPDU_PROC_EN |
+@@ -447,6 +517,23 @@ static int rtw8852c_pwr_on_func(struct r
  	rtw89_write32_mask(rtwdev, R_AX_LED1_FUNC_SEL, B_AX_PINMUX_EESK_FUNC_SEL_V1_MASK,
  			   PINMUX_EESK_FUNC_SEL_BT_LOG);
  
-+	if (rtw89_is_ap_fw(rtwdev) &&
-+	    !of_property_read_bool(rtwdev->dev->of_node,
-+				   "realtek,preserve-xtal-si-ctrl")) {
-+		ret = rtw89_mac_write_xtal_si(rtwdev, 0x08, 0, 0x03);
-+		if (ret)
-+			return ret;
++	if (rtw89_is_ap_fw(rtwdev)) {
++		u8 efuse_val = 0xff;
++
++		if (!rtw89_efuse_read_phys_ddv(rtwdev, &efuse_val, 0x5E9, 1) &&
++		    efuse_val != 0xAA)
++			rtw89_write32_mask(rtwdev, R_AX_SPSANA_ON_CTRL0,
++					   B_AX_VOL_L1_ANA_MASK, 0xA);
++
++		if (!of_property_read_bool(rtwdev->dev->of_node,
++					   "realtek,preserve-xtal-si-ctrl")) {
++			ret = rtw89_mac_write_xtal_si(rtwdev, 0x08, 0, 0x03);
++			if (ret)
++				return ret;
++			rtwdev->cfo_tracking.share_xtal = true;
++		}
 +	}
 +
  	return 0;
  }
  
-@@ -502,10 +570,15 @@ static int rtw8852c_pwr_off_func(struct rtw89_dev *rtwdev)
+@@ -502,10 +589,15 @@ static int rtw8852c_pwr_off_func(struct
  	rtw89_write32_set(rtwdev, R_AX_SYS_PW_CTRL, B_AX_APFM_OFFMAC);
  
  	ret = read_poll_timeout(rtw89_read32, val32, !(val32 & B_AX_APFM_OFFMAC),
@@ -154,7 +192,7 @@ index 8082188..10f20a6 100644
  	if (rtwdev->hci.type == RTW89_HCI_TYPE_PCIE)
  		rtw89_write32(rtwdev, R_AX_WLLPS_CTRL, SW_LPS_OPTION);
  	else if (rtwdev->hci.type == RTW89_HCI_TYPE_USB)
-@@ -634,6 +707,7 @@ static int rtw8852c_read_efuse(struct rtw89_dev *rtwdev, u8 *log_map,
+@@ -634,6 +726,7 @@ static int rtw8852c_read_efuse(struct rt
  			       enum rtw89_efuse_block block)
  {
  	struct rtw89_efuse *efuse = &rtwdev->efuse;
@@ -162,7 +200,7 @@ index 8082188..10f20a6 100644
  	struct rtw8852c_efuse *map;
  
  	map = (struct rtw8852c_efuse *)log_map;
-@@ -658,6 +732,14 @@ static int rtw8852c_read_efuse(struct rtw89_dev *rtwdev, u8 *log_map,
+@@ -658,6 +751,17 @@ static int rtw8852c_read_efuse(struct rt
  	efuse->rfe_type = map->rfe_type;
  	efuse->xtal_cap = map->xtal_k;
  
@@ -174,10 +212,13 @@ index 8082188..10f20a6 100644
 +		rtw89_factory_fill_tssi(rtwdev, cal);
 +	}
 +
++	if (efuse->xtal_cap == 0xff)
++		efuse->xtal_cap = 0x3f;
++
  	return 0;
  }
  
-@@ -1009,6 +1091,56 @@ static const struct rtw8852c_bb_gain_op1db bb_gain_op1db_a = {
+@@ -1009,6 +1113,56 @@ static const struct rtw8852c_bb_gain_op1
  	.mask_tia0_lna6 = 0xff000000,
  };
  
@@ -234,7 +275,7 @@ index 8082188..10f20a6 100644
  static void rtw8852c_set_gain_error(struct rtw89_dev *rtwdev,
  				    enum rtw89_subband subband,
  				    enum rtw89_rf_path path)
-@@ -1059,6 +1191,9 @@ static void rtw8852c_set_gain_error(struct rtw89_dev *rtwdev,
+@@ -1059,6 +1213,9 @@ static void rtw8852c_set_gain_error(stru
  		mask = bb_gain_op1db_a.mask_tia0_lna6;
  		val = gain->tia_lna_op1db[gain_band][path][7];
  		rtw89_phy_write32_mask(rtwdev, reg, mask, val);
@@ -244,7 +285,7 @@ index 8082188..10f20a6 100644
  	}
  
  	for (i = 0; i < TIA_GAIN_NUM; i++) {
-@@ -1239,6 +1374,83 @@ static void rtw8852c_ctrl_ch(struct rtw89_dev *rtwdev,
+@@ -1239,6 +1396,83 @@ static void rtw8852c_ctrl_ch(struct rtw8
  	rtw89_phy_write32_idx(rtwdev, R_MAC_PIN_SEL, B_CH_IDX_SEG0, chan_idx, phy_idx);
  }
  
@@ -328,7 +369,7 @@ index 8082188..10f20a6 100644
  static void rtw8852c_bw_setting(struct rtw89_dev *rtwdev, u8 bw, u8 path)
  {
  	static const u32 adc_sel[2] = {0xC0EC, 0xC1EC};
-@@ -1375,11 +1587,20 @@ rtw8852c_ctrl_bw(struct rtw89_dev *rtwdev, u8 pri_ch, u8 bw,
+@@ -1375,11 +1609,20 @@ rtw8852c_ctrl_bw(struct rtw89_dev *rtwde
  	}
  
  	if (phy_idx == RTW89_PHY_0) {
@@ -353,7 +394,7 @@ index 8082188..10f20a6 100644
  	}
  
  	rtw8852c_edcca_per20_bitmap_sifs(rtwdev, bw, phy_idx);
-@@ -1755,6 +1976,32 @@ void rtw8852c_bb_gpio_rfm(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
+@@ -1755,6 +1998,32 @@ void rtw8852c_bb_gpio_rfm(struct rtw89_d
  	rtw89_phy_write32_mask(rtwdev, cr, mask, val);
  }
  
@@ -386,13 +427,17 @@ index 8082188..10f20a6 100644
  static void rtw8852c_bb_gpio_init(struct rtw89_dev *rtwdev)
  {
  	static const u32 cr_bases[] = {0x5800, 0x7800};
-@@ -1793,13 +2040,37 @@ static void rtw8852c_bb_gpio_init(struct rtw89_dev *rtwdev)
+@@ -1793,13 +2062,37 @@ static void rtw8852c_bb_gpio_init(struct
  	rtw8852c_bb_gpio_trsw(rtwdev, RF_PATH_B, 1, 1, 0, 1, 0);
  	rtw8852c_bb_gpio_trsw(rtwdev, RF_PATH_B, 1, 1, 1, 1, 0);
  
 -	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_A, PAPE_RFM, 0, 0, 0, 0x0);
 -	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_A, TRSW_RFM, 0, 0, 0, 0x4);
 -	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_A, LNAON_RFM, 0, 0, 0, 0x8);
+-
+-	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, PAPE_RFM, 0, 0, 0, 0x0);
+-	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, TRSW_RFM, 0, 0, 0, 0x4);
+-	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, LNAON_RFM, 0, 0, 0, 0x8);
 +	rtw8852c_bb_gpio_rfm_init(rtwdev);
 +}
 +
@@ -406,10 +451,7 @@ index 8082188..10f20a6 100644
 +
 +	lna_inv = rfe_type == 53 || rfe_type == 54 ||
 +		  rfe_type == 63 || rfe_type == 64;
- 
--	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, PAPE_RFM, 0, 0, 0, 0x0);
--	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, TRSW_RFM, 0, 0, 0, 0x4);
--	rtw8852c_bb_gpio_rfm(rtwdev, RF_PATH_B, LNAON_RFM, 0, 0, 0, 0x8);
++
 +	if (lna_inv || rfe_type == 51 || rfe_type == 52) {
 +		rtw89_phy_route_rfe_gpio(rtwdev, RF_PATH_A, 10, true,
 +					 RFE_SEL0_SRC_TRSW_RFM);
@@ -430,7 +472,7 @@ index 8082188..10f20a6 100644
  }
  
  static void rtw8852c_bb_macid_ctrl_init(struct rtw89_dev *rtwdev,
-@@ -1862,9 +2133,20 @@ static void rtw8852c_set_channel_bb(struct rtw89_dev *rtwdev,
+@@ -1862,9 +2155,20 @@ static void rtw8852c_set_channel_bb(stru
  				      B_PD_ARBITER_OFF, 0x1, phy_idx);
  	}
  
@@ -454,7 +496,30 @@ index 8082188..10f20a6 100644
  	rtw8852c_5m_mask(rtwdev, chan, phy_idx);
  
  	if (chan->band_width == RTW89_CHANNEL_WIDTH_160 &&
-@@ -1902,6 +2184,12 @@ static void rtw8852c_set_channel_bb(struct rtw89_dev *rtwdev,
+@@ -1887,13 +2191,15 @@ static void rtw8852c_set_channel_bb(stru
+ 		}
+ 	}
+ 
+-	if (chan->band_type == RTW89_BAND_6G &&
+-	    chan->band_width == RTW89_CHANNEL_WIDTH_160)
+-		rtw89_phy_write32_idx(rtwdev, R_CDD_EVM_CHK_EN,
+-				      B_CDD_EVM_CHK_EN, 0, phy_idx);
+-	else
+-		rtw89_phy_write32_idx(rtwdev, R_CDD_EVM_CHK_EN,
+-				      B_CDD_EVM_CHK_EN, 1, phy_idx);
++	if (!rtw89_is_ap_fw(rtwdev)) {
++		if (chan->band_type == RTW89_BAND_6G &&
++		    chan->band_width == RTW89_CHANNEL_WIDTH_160)
++			rtw89_phy_write32_idx(rtwdev, R_CDD_EVM_CHK_EN,
++					      B_CDD_EVM_CHK_EN, 0, phy_idx);
++		else
++			rtw89_phy_write32_idx(rtwdev, R_CDD_EVM_CHK_EN,
++					      B_CDD_EVM_CHK_EN, 1, phy_idx);
++	}
+ 
+ 	if (!rtwdev->dbcc_en) {
+ 		mask = B_P0_TXPW_RSTB_TSSI | B_P0_TXPW_RSTB_MANON;
+@@ -1902,6 +2208,12 @@ static void rtw8852c_set_channel_bb(stru
  		mask = B_P1_TXPW_RSTB_TSSI | B_P1_TXPW_RSTB_MANON;
  		rtw89_phy_write32_mask(rtwdev, R_P1_TXPW_RSTB, mask, 0x1);
  		rtw89_phy_write32_mask(rtwdev, R_P1_TXPW_RSTB, mask, 0x3);
@@ -467,16 +532,60 @@ index 8082188..10f20a6 100644
  	} else {
  		if (phy_idx == RTW89_PHY_0) {
  			mask = B_P0_TXPW_RSTB_TSSI | B_P0_TXPW_RSTB_MANON;
-@@ -2007,6 +2295,8 @@ static void rtw8852c_rfk_channel(struct rtw89_dev *rtwdev,
+@@ -1997,22 +2309,47 @@ static void rtw8852c_rfk_init(struct rtw
+ 	rtw8852c_rx_dck(rtwdev, RTW89_PHY_0, false);
+ }
+ 
++static bool rtw8852c_is_passive_dfs_cac(struct rtw89_vif_link *rtwvif_link)
++{
++	struct ieee80211_bss_conf *bss_conf;
++	struct ieee80211_chanctx_conf *ctx;
++	bool passive = false;
++
++	rcu_read_lock();
++	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, false);
++	if (bss_conf) {
++		ctx = rcu_dereference(bss_conf->chanctx_conf);
++		if (ctx && ctx->radar_enabled && !bss_conf->enable_beacon)
++			passive = true;
++	}
++	rcu_read_unlock();
++
++	return passive;
++}
++
+ static void rtw8852c_rfk_channel(struct rtw89_dev *rtwdev,
+ 				 struct rtw89_vif_link *rtwvif_link)
+ {
+ 	enum rtw89_chanctx_idx chanctx_idx = rtwvif_link->chanctx_idx;
+ 	enum rtw89_phy_idx phy_idx = rtwvif_link->phy_idx;
++	bool passive_cac = rtw8852c_is_passive_dfs_cac(rtwvif_link);
+ 
+ 	rtw8852c_mcc_get_ch_info(rtwdev, phy_idx);
  	rtw89_btc_ntfy_conn_rfk(rtwdev, true);
++	rtw8852c_dfs_en(rtwdev, false);
  
  	rtw8852c_rx_dck(rtwdev, phy_idx, false);
-+	if (rtw8852c_ap_efem(rtwdev))
-+		rtw8852c_txgapk(rtwdev, phy_idx, chanctx_idx);
- 	rtw8852c_iqk(rtwdev, phy_idx, chanctx_idx);
- 	rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
- 	rtw8852c_tssi(rtwdev, phy_idx, chanctx_idx);
-@@ -2042,7 +2332,7 @@ static u32 rtw8852c_bb_cal_txpwr_ref(struct rtw89_dev *rtwdev,
+-	rtw8852c_iqk(rtwdev, phy_idx, chanctx_idx);
+-	rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
+-	rtw8852c_tssi(rtwdev, phy_idx, chanctx_idx);
+-	rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
+-	rtw8852c_dpk(rtwdev, phy_idx, chanctx_idx);
++	if (!passive_cac) {
++		if (rtw8852c_ap_efem(rtwdev))
++			rtw8852c_txgapk(rtwdev, phy_idx, chanctx_idx);
++		rtw8852c_iqk(rtwdev, phy_idx, chanctx_idx);
++		rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
++		rtw8852c_tssi(rtwdev, phy_idx, chanctx_idx);
++		rtw89_btc_ntfy_preserve_bt_time(rtwdev, 30);
++		rtw8852c_dpk(rtwdev, phy_idx, chanctx_idx);
++	}
+ 
++	rtw8852c_dfs_en(rtwdev, true);
+ 	rtw89_btc_ntfy_conn_rfk(rtwdev, false);
+ 	rtw89_fw_h2c_rf_ntfy_mcc(rtwdev);
+ }
+@@ -2042,7 +2379,7 @@ static u32 rtw8852c_bb_cal_txpwr_ref(str
  				     enum rtw89_phy_idx phy_idx,
  				     s16 ref, u16 pwr_ofst_decrease)
  {
@@ -485,29 +594,21 @@ index 8082188..10f20a6 100644
  	u16 tssi_16dbm_cw = 0x12c;
  	s16 pwr_s10_3 = 0;
  	s16 rf_pwr_cw = 0;
-@@ -2206,10 +2496,17 @@ static void rtw8852c_set_tx_shape(struct rtw89_dev *rtwdev,
- 					     (enum rtw89_mac_idx)phy_idx,
- 					     tx_shape_ofdm);
- 
--	rtw89_phy_write32_set(rtwdev, R_P0_DAC_COMP_POST_DPD_EN,
--			      B_P0_DAC_COMP_POST_DPD_EN);
--	rtw89_phy_write32_set(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
--			      B_P1_DAC_COMP_POST_DPD_EN);
-+	if (rtw8852c_ap_efem(rtwdev)) {
-+		rtw89_phy_write32_clr(rtwdev, R_P0_DAC_COMP_POST_DPD_EN,
-+				      B_P0_DAC_COMP_POST_DPD_EN);
-+		rtw89_phy_write32_clr(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
-+				      B_P1_DAC_COMP_POST_DPD_EN);
-+	} else {
-+		rtw89_phy_write32_set(rtwdev, R_P0_DAC_COMP_POST_DPD_EN,
-+				      B_P0_DAC_COMP_POST_DPD_EN);
-+		rtw89_phy_write32_set(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
-+				      B_P1_DAC_COMP_POST_DPD_EN);
+@@ -2210,6 +2547,13 @@ static void rtw8852c_set_tx_shape(struct
+ 			      B_P0_DAC_COMP_POST_DPD_EN);
+ 	rtw89_phy_write32_set(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
+ 			      B_P1_DAC_COMP_POST_DPD_EN);
++
++	if (rtw89_is_ap_fw(rtwdev)) {
++		rtw89_phy_write32_mask(rtwdev, R_P0_DPD_PW_OFST_SRC_SEL,
++				       B_P0_DPD_PW_OFST_SRC_SEL_MASK, 0x6);
++		rtw89_phy_write32_mask(rtwdev, R_P1_DPD_PW_OFST_SRC_SEL,
++				       B_P1_DPD_PW_OFST_SRC_SEL_MASK, 0x6);
 +	}
  }
  
  static void rtw8852c_set_txpwr_diff(struct rtw89_dev *rtwdev,
-@@ -2230,6 +2527,7 @@ static void rtw8852c_set_txpwr_sar_diff(struct rtw89_dev *rtwdev,
+@@ -2230,6 +2574,7 @@ static void rtw8852c_set_txpwr_sar_diff(
  		.center_freq = chan->freq,
  		.force_path = true,
  	};
@@ -515,7 +616,7 @@ index 8082188..10f20a6 100644
  	s16 sar_rf;
  	s8 sar_mac;
  
-@@ -2237,12 +2535,12 @@ static void rtw8852c_set_txpwr_sar_diff(struct rtw89_dev *rtwdev,
+@@ -2237,12 +2582,12 @@ static void rtw8852c_set_txpwr_sar_diff(
  		return;
  
  	sar_parm.path = RF_PATH_A;
@@ -530,27 +631,27 @@ index 8082188..10f20a6 100644
  	sar_rf = rtw89_phy_txpwr_mac_to_rf(rtwdev, sar_mac);
  	rtw89_phy_write32_mask(rtwdev, R_P1_TXPWRB, B_TXPWRB_MAX, sar_rf);
  }
-@@ -2494,6 +2792,9 @@ static void rtw8852c_ctrl_tx_path_tmac(struct rtw89_dev *rtwdev, u8 tx_path,
+@@ -2494,6 +2839,9 @@ static void rtw8852c_ctrl_tx_path_tmac(s
  static void rtw8852c_ctrl_nbtg_bt_tx(struct rtw89_dev *rtwdev, bool en,
  				     enum rtw89_phy_idx phy_idx)
  {
-+	if (rtw8852c_ap_efem(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev))
 +		return;
 +
  	if (en) {
  		rtw89_phy_write32_mask(rtwdev, R_PATH0_FRC_FIR_TYPE_V1,
  				       B_PATH0_FRC_FIR_TYPE_MSK_V1, 0x3);
-@@ -2665,6 +2966,9 @@ static void rtw8852c_btc_set_rfe(struct rtw89_dev *rtwdev)
+@@ -2665,6 +3013,9 @@ static void rtw8852c_btc_set_rfe(struct
  static void rtw8852c_ctrl_btg_bt_rx(struct rtw89_dev *rtwdev, bool en,
  				    enum rtw89_phy_idx phy_idx)
  {
-+	if (rtw8852c_ap_efem(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev))
 +		return;
 +
  	if (en) {
  		rtw89_phy_write32_mask(rtwdev, R_PATH0_BT_SHARE_V1,
  				       B_PATH0_BT_SHARE_V1, 0x1);
-@@ -3100,9 +3404,9 @@ static const struct rtw89_chip_ops rtw8852c_chip_ops = {
+@@ -3100,9 +3451,9 @@ static const struct rtw89_chip_ops rtw88
  	.set_channel_help	= rtw8852c_set_channel_help,
  	.read_efuse		= rtw8852c_read_efuse,
  	.read_phycap		= rtw8852c_read_phycap,
@@ -562,7 +663,7 @@ index 8082188..10f20a6 100644
  	.rfk_hw_init		= NULL,
  	.rfk_init		= rtw8852c_rfk_init,
  	.rfk_init_late		= NULL,
-@@ -3159,6 +3463,31 @@ static const struct rtw89_chip_ops rtw8852c_chip_ops = {
+@@ -3159,6 +3510,32 @@ static const struct rtw89_chip_ops rtw88
  	.btc_set_policy		= rtw89_btc_set_policy_v1,
  };
  
@@ -589,12 +690,13 @@ index 8082188..10f20a6 100644
 +	.qta_def_override = &rtw8852c_ap_qta_def,
 +	.rfe_tables = rtw89_8852c_ap_rfe_tables,
 +	.n_rfe_tables = ARRAY_SIZE(rtw89_8852c_ap_rfe_tables),
++	.nctl_table_override = &rtw89_8852c_ap_nctl_table,
 +};
 +
  const struct rtw89_chip_info rtw8852c_chip_info = {
  	.chip_id		= RTL8852C,
  	.chip_gen		= RTW89_CHIP_AX,
-@@ -3174,6 +3503,7 @@ const struct rtw89_chip_info rtw8852c_chip_info = {
+@@ -3174,6 +3551,7 @@ const struct rtw89_chip_info rtw8852c_ch
  	.bbmcu_nr		= 0,
  	.needed_fw_elms		= 0,
  	.fw_blacklist		= &rtw89_fw_blacklist_default,
@@ -602,7 +704,7 @@ index 8082188..10f20a6 100644
  	.fifo_size		= 458752,
  	.small_fifo_size	= false,
  	.dle_scc_rsvd_size	= 0,
-@@ -3323,6 +3653,7 @@ const struct rtw89_chip_info rtw8852c_chip_info = {
+@@ -3323,6 +3701,7 @@ const struct rtw89_chip_info rtw8852c_ch
  EXPORT_SYMBOL(rtw8852c_chip_info);
  
  MODULE_FIRMWARE(RTW8852C_MODULE_FIRMWARE);
@@ -610,3 +712,44 @@ index 8082188..10f20a6 100644
  MODULE_AUTHOR("Realtek Corporation");
  MODULE_DESCRIPTION("Realtek 802.11ax wireless 8852C driver");
  MODULE_LICENSE("Dual BSD/GPL");
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/reg.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/reg.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/reg.h
+@@ -260,6 +260,9 @@
+ #define R_AX_LDO_AON_CTRL0 0x0218
+ #define B_AX_PD_REGU_L BIT(16)
+ 
++#define R_AX_SPSANA_ON_CTRL0 0x0220
++#define B_AX_VOL_L1_ANA_MASK GENMASK(3, 0)
++
+ #define R_AX_SPSANA_ON_CTRL1 0x0224
+ 
+ #define R_AX_SPS_ANA_ON_CTRL2 0x0228
+@@ -312,6 +315,8 @@
+ #define B_AX_LED1_PULL_LOW_EN BIT(18)
+ #define B_AX_EESK_PULL_LOW_EN BIT(17)
+ #define B_AX_EECS_PULL_LOW_EN BIT(16)
++#define B_AX_GPIO6_PULL_LOW_EN BIT(6)
++#define B_AX_GPIO3_PULL_LOW_EN BIT(3)
+ 
+ #define R_AX_GPIO0_16_EECS_EESK_LED1_PULL_LOW_EN 0x02E4
+ #define B_AX_GPIO16_PULL_LOW_EN_V1 BIT(19)
+@@ -9901,6 +9906,8 @@
+ #define B_P0_TSSI_MV_MIX GENMASK(19, 11)
+ #define B_P0_TSSI_MV_AVG GENMASK(13, 11)
+ #define B_P0_TSSI_MV_CLR BIT(14)
++#define R_P0_DPD_PW_OFST_SRC_SEL 0x58E8
++#define B_P0_DPD_PW_OFST_SRC_SEL_MASK GENMASK(28, 26)
+ #define R_TXGAIN_SCALE 0x58F0
+ #define B_TXGAIN_SCALE_EN BIT(19)
+ #define B_TXGAIN_SCALE_OFT GENMASK(31, 24)
+@@ -10062,6 +10069,8 @@
+ #define B_P1_TSSI_MV_MIX GENMASK(19, 11)
+ #define B_P1_TSSI_MV_AVG GENMASK(13, 11)
+ #define B_P1_TSSI_MV_CLR BIT(14)
++#define R_P1_DPD_PW_OFST_SRC_SEL 0x78E8
++#define B_P1_DPD_PW_OFST_SRC_SEL_MASK GENMASK(28, 26)
+ #define R_P1_DAC_COMP_POST_DPD_EN 0x78F8
+ #define B_P1_DAC_COMP_POST_DPD_EN BIT(31)
+ #define R_TSSI_THOF 0x7C00

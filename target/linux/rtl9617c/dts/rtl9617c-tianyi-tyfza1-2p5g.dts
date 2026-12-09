@@ -92,6 +92,7 @@
 		phone {
 			label = "LED_FXS";
 			gpios = <&gpio_bank4 11 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "fxs0";
 		};
 		lan1 {
 			label = "LED_EPHY0";
@@ -142,13 +143,18 @@
 			gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
 			debounce-interval = <60>;
 		};
-		led {
-			label = "led";
-			linux,code = <KEY_LIGHTS_TOGGLE>;
-			gpios = <&gpio_bank2 2 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
-		};
+		/*
+		 * Stock DTB's btn_led (gpio_bank2 2) collides with voip_spi
+		 * (GPIO_200..203) wired to the PEF31001 SLIC; omit it so FXS
+		 * owns PER_SPI cleanly.
+		 */
 	};
+};
+
+&fxs {
+	realtek,slic-type = "pef31001";
+	reset-gpios = <&gpio_bank3 2 GPIO_ACTIVE_LOW>;
+	status = "okay";
 };
 
 &gpio0 {

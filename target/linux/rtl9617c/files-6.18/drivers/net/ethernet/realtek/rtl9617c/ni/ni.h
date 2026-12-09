@@ -307,6 +307,7 @@ struct rtl9617c_ni_port {
 	struct phylink_config phylink_config;
 	struct phy *serdes;
 	phy_interface_t interface;
+	int serdes_speed;
 	unsigned int id;
 	u8 mac_offset;
 	bool registered;

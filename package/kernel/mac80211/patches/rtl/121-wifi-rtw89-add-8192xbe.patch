@@ -57,7 +57,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
 ===================================================================
 --- /dev/null
 +++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
-@@ -0,0 +1,3228 @@
+@@ -0,0 +1,3235 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* Copyright(c) 2019-2022  Realtek Corporation
 + */
@@ -2025,12 +2025,19 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
 +{
 +	enum rtw89_chanctx_idx chanctx_idx = rtwvif_link->chanctx_idx;
 +	enum rtw89_phy_idx phy_idx = rtwvif_link->phy_idx;
++	u32 tx_en;
++
++	rtw89_chip_stop_sch_tx(rtwdev, rtwvif_link->mac_idx, &tx_en,
++			       RTW89_SCH_TX_SEL_ALL);
++	rtw8192xb_wait_rx_mode(rtwdev);
 +
 +	rtw8192xb_rfk_rx_dck(rtwdev);
 +	rtw8192xb_txgapk(rtwdev, phy_idx);
 +	rtw8192xb_rfk_iqk(rtwdev, phy_idx);
 +	rtw8192xb_tssi(rtwdev, phy_idx, chanctx_idx);
 +	rtw8192xb_dpk(rtwdev, phy_idx, chanctx_idx);
++
++	rtw89_chip_resume_sch_tx(rtwdev, rtwvif_link->mac_idx, tx_en);
 +}
 +
 +static void rtw8192xb_rfk_band_changed(struct rtw89_dev *rtwdev,

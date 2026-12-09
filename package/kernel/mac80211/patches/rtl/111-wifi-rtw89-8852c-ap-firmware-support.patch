@@ -593,7 +593,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	} else {
  		if (phy_idx == RTW89_PHY_0) {
  			mask = B_P0_TXPW_RSTB_TSSI | B_P0_TXPW_RSTB_MANON;
-@@ -1997,22 +2346,47 @@ static void rtw8852c_rfk_init(struct rtw
+@@ -1997,22 +2346,51 @@ static void rtw8852c_rfk_init(struct rtw
  	rtw8852c_rx_dck(rtwdev, RTW89_PHY_0, false);
  }
  
@@ -621,9 +621,12 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	enum rtw89_chanctx_idx chanctx_idx = rtwvif_link->chanctx_idx;
  	enum rtw89_phy_idx phy_idx = rtwvif_link->phy_idx;
 +	bool passive_cac = rtw8852c_is_passive_dfs_cac(rtwvif_link);
++	u32 tx_en;
  
  	rtw8852c_mcc_get_ch_info(rtwdev, phy_idx);
  	rtw89_btc_ntfy_conn_rfk(rtwdev, true);
++	rtw89_chip_stop_sch_tx(rtwdev, rtwvif_link->mac_idx, &tx_en,
++			       RTW89_SCH_TX_SEL_ALL);
 +	rtw8852c_dfs_en(rtwdev, false);
  
  	rtw8852c_rx_dck(rtwdev, phy_idx, false);
@@ -643,10 +646,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
 +	}
  
 +	rtw8852c_dfs_en(rtwdev, true);
++	rtw89_chip_resume_sch_tx(rtwdev, rtwvif_link->mac_idx, tx_en);
  	rtw89_btc_ntfy_conn_rfk(rtwdev, false);
  	rtw89_fw_h2c_rf_ntfy_mcc(rtwdev);
  }
-@@ -2042,7 +2416,7 @@ static u32 rtw8852c_bb_cal_txpwr_ref(str
+@@ -2042,7 +2420,7 @@ static u32 rtw8852c_bb_cal_txpwr_ref(str
  				     enum rtw89_phy_idx phy_idx,
  				     s16 ref, u16 pwr_ofst_decrease)
  {
@@ -655,7 +659,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	u16 tssi_16dbm_cw = 0x12c;
  	s16 pwr_s10_3 = 0;
  	s16 rf_pwr_cw = 0;
-@@ -2210,6 +2584,13 @@ static void rtw8852c_set_tx_shape(struct
+@@ -2210,6 +2588,13 @@ static void rtw8852c_set_tx_shape(struct
  			      B_P0_DAC_COMP_POST_DPD_EN);
  	rtw89_phy_write32_set(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
  			      B_P1_DAC_COMP_POST_DPD_EN);
@@ -669,7 +673,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  }
  
  static void rtw8852c_set_txpwr_diff(struct rtw89_dev *rtwdev,
-@@ -2230,6 +2611,7 @@ static void rtw8852c_set_txpwr_sar_diff(
+@@ -2230,6 +2615,7 @@ static void rtw8852c_set_txpwr_sar_diff(
  		.center_freq = chan->freq,
  		.force_path = true,
  	};
@@ -677,7 +681,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	s16 sar_rf;
  	s8 sar_mac;
  
-@@ -2237,12 +2619,12 @@ static void rtw8852c_set_txpwr_sar_diff(
+@@ -2237,12 +2623,12 @@ static void rtw8852c_set_txpwr_sar_diff(
  		return;
  
  	sar_parm.path = RF_PATH_A;
@@ -692,7 +696,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	sar_rf = rtw89_phy_txpwr_mac_to_rf(rtwdev, sar_mac);
  	rtw89_phy_write32_mask(rtwdev, R_P1_TXPWRB, B_TXPWRB_MAX, sar_rf);
  }
-@@ -2494,6 +2876,9 @@ static void rtw8852c_ctrl_tx_path_tmac(s
+@@ -2494,6 +2880,9 @@ static void rtw8852c_ctrl_tx_path_tmac(s
  static void rtw8852c_ctrl_nbtg_bt_tx(struct rtw89_dev *rtwdev, bool en,
  				     enum rtw89_phy_idx phy_idx)
  {
@@ -702,7 +706,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	if (en) {
  		rtw89_phy_write32_mask(rtwdev, R_PATH0_FRC_FIR_TYPE_V1,
  				       B_PATH0_FRC_FIR_TYPE_MSK_V1, 0x3);
-@@ -2665,6 +3050,9 @@ static void rtw8852c_btc_set_rfe(struct
+@@ -2665,6 +3054,9 @@ static void rtw8852c_btc_set_rfe(struct
  static void rtw8852c_ctrl_btg_bt_rx(struct rtw89_dev *rtwdev, bool en,
  				    enum rtw89_phy_idx phy_idx)
  {
@@ -712,7 +716,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	if (en) {
  		rtw89_phy_write32_mask(rtwdev, R_PATH0_BT_SHARE_V1,
  				       B_PATH0_BT_SHARE_V1, 0x1);
-@@ -3100,9 +3488,9 @@ static const struct rtw89_chip_ops rtw88
+@@ -3100,9 +3492,9 @@ static const struct rtw89_chip_ops rtw88
  	.set_channel_help	= rtw8852c_set_channel_help,
  	.read_efuse		= rtw8852c_read_efuse,
  	.read_phycap		= rtw8852c_read_phycap,
@@ -724,7 +728,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	.rfk_hw_init		= NULL,
  	.rfk_init		= rtw8852c_rfk_init,
  	.rfk_init_late		= NULL,
-@@ -3159,6 +3547,32 @@ static const struct rtw89_chip_ops rtw88
+@@ -3159,6 +3551,32 @@ static const struct rtw89_chip_ops rtw88
  	.btc_set_policy		= rtw89_btc_set_policy_v1,
  };
  
@@ -757,7 +761,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  const struct rtw89_chip_info rtw8852c_chip_info = {
  	.chip_id		= RTL8852C,
  	.chip_gen		= RTW89_CHIP_AX,
-@@ -3174,6 +3588,7 @@ const struct rtw89_chip_info rtw8852c_ch
+@@ -3174,6 +3592,7 @@ const struct rtw89_chip_info rtw8852c_ch
  	.bbmcu_nr		= 0,
  	.needed_fw_elms		= 0,
  	.fw_blacklist		= &rtw89_fw_blacklist_default,
@@ -765,7 +769,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	.fifo_size		= 458752,
  	.small_fifo_size	= false,
  	.dle_scc_rsvd_size	= 0,
-@@ -3257,8 +3672,8 @@ const struct rtw89_chip_info rtw8852c_ch
+@@ -3257,8 +3676,8 @@ const struct rtw89_chip_info rtw8852c_ch
  	.dav_phy_efuse_size	= 96,
  	.dav_log_efuse_size	= 16,
  	.efuse_blocks		= NULL,
@@ -776,7 +780,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c.c
  	.para_ver		= 0x1,
  	.wlcx_desired		= 0x06000000,
  	.scbd			= 0x1,
-@@ -3323,6 +3738,7 @@ const struct rtw89_chip_info rtw8852c_ch
+@@ -3323,6 +3742,7 @@ const struct rtw89_chip_info rtw8852c_ch
  EXPORT_SYMBOL(rtw8852c_chip_info);
  
  MODULE_FIRMWARE(RTW8852C_MODULE_FIRMWARE);

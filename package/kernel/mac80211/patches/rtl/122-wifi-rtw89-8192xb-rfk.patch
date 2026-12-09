@@ -5,11 +5,11 @@ Add the RTL8192XB RF calibration implementation.
 
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
-diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
-index 81659a8..c97711f 100644
---- a/drivers/net/wireless/realtek/rtw89/core.h
-+++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -5552,6 +5552,23 @@ struct rtw89_rx_dck_info {
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+@@ -5554,6 +5554,23 @@ struct rtw89_rx_dck_info {
  	u8 thermal[RF_PATH_MAX];
  };
  
@@ -33,7 +33,7 @@ index 81659a8..c97711f 100644
  struct rtw89_iqk_info {
  	bool lok_cor_fail[RTW89_IQK_CHS_NR][RTW89_IQK_PATH_NR];
  	bool lok_fin_fail[RTW89_IQK_CHS_NR][RTW89_IQK_PATH_NR];
-@@ -6532,6 +6549,7 @@ struct rtw89_dev {
+@@ -6541,6 +6558,7 @@ struct rtw89_dev {
  	struct rtw89_rfk_mcc_info rfk_mcc;
  	struct rtw89_lck_info lck;
  	struct rtw89_rx_dck_info rx_dck;
@@ -41,12 +41,11 @@ index 81659a8..c97711f 100644
  	bool is_tssi_mode[RF_PATH_MAX];
  	bool is_bt_iqk_timeout;
  
-diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
-new file mode 100644
-index 0000000..60318d7
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
+===================================================================
 --- /dev/null
-+++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
-@@ -0,0 +1,3452 @@
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
+@@ -0,0 +1,3443 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
 +#include <linux/iopoll.h>
@@ -162,7 +161,7 @@ index 0000000..60318d7
 +				 rtwdev, addr, mask) == 0;
 +}
 +
-+static void rtw8192xb_wait_rx_mode(struct rtw89_dev *rtwdev)
++void rtw8192xb_wait_rx_mode(struct rtw89_dev *rtwdev)
 +{
 +	u32 rf_mode;
 +	u8 path;
@@ -949,15 +948,11 @@ index 0000000..60318d7
 +	static const u32 rf_regs[] = {0x0, 0x10005, 0xdf};
 +	u32 kip_bkup[RF_PATH_NUM_8192XB][ARRAY_SIZE(kip_regs)];
 +	u32 rf_bkup[RF_PATH_NUM_8192XB][ARRAY_SIZE(rf_regs)];
-+	u32 tx_en;
 +	u8 path;
 +	int i;
 +
 +	if (rtwdev->efuse.rfe_type > 50)
 +		return;
-+
-+	rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
-+	rtw8192xb_wait_rx_mode(rtwdev);
 +
 +	for (path = RF_PATH_A; path < RF_PATH_NUM_8192XB; path++) {
 +		for (i = 0; i < ARRAY_SIZE(kip_regs); i++)
@@ -981,8 +976,6 @@ index 0000000..60318d7
 +		rtw89_write_rf(rtwdev, path, RR_RSV1, RFREG_MASK, 1);
 +		rtw8192xb_txgapk_rxagc_onoff(rtwdev, path, true);
 +	}
-+
-+	rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
 +}
 +
 +static void rtw8192xb_tssi_disable(struct rtw89_dev *rtwdev)
@@ -1681,6 +1674,7 @@ index 0000000..60318d7
 +							   0x1ff);
 +	}
 +	dpk->edpk_dgain_thrs = 0xa00;
++	dpk->edpk_en = device_property_read_bool(rtwdev->dev, "realtek,pa-coupler");
 +
 +	rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd22c, 0x1f800000, 0x29);
 +	rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd230, 0x0003ffff, 0x24924);
@@ -2685,6 +2679,9 @@ index 0000000..60318d7
 +{
 +	u32 rfa_fd, fem_id;
 +
++	if (!rtwdev->dpk.edpk_en)
++		return false;
++
 +	if (!rtw89_is_ap_fw(rtwdev) || rtwdev->efuse.rfe_type != 54)
 +		return false;
 +
@@ -3148,7 +3145,6 @@ index 0000000..60318d7
 +		   enum rtw89_chanctx_idx chanctx_idx)
 +{
 +	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, chanctx_idx);
-+	u32 tx_en;
 +	u8 path;
 +
 +	if (rtw8192xb_edpk_is_supported(rtwdev)) {
@@ -3157,10 +3153,7 @@ index 0000000..60318d7
 +				rtw8192xb_dpk_onoff(rtwdev, path, true);
 +			return;
 +		}
-+		rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
-+		rtw8192xb_wait_rx_mode(rtwdev);
 +		rtw8192xb_edpk_cal_select(rtwdev, chan);
-+		rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
 +		return;
 +	}
 +
@@ -3168,10 +3161,7 @@ index 0000000..60318d7
 +		for (path = RF_PATH_A; path < RF_PATH_NUM_8192XB; path++)
 +			rtw8192xb_dpk_onoff(rtwdev, path, true);
 +	} else {
-+		rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
-+		rtw8192xb_wait_rx_mode(rtwdev);
 +		rtw8192xb_dpk_cal_select(rtwdev, chan);
-+		rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
 +	}
 +}
 +
@@ -3499,12 +3489,11 @@ index 0000000..60318d7
 +		lck->thermal[RF_PATH_B] = cur_ther[RF_PATH_B];
 +	}
 +}
-diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
-new file mode 100644
-index 0000000..89972d7
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
+===================================================================
 --- /dev/null
-+++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
-@@ -0,0 +1,36 @@
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
+@@ -0,0 +1,37 @@
 +/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 +
 +#ifndef __RTW89_8192XB_RFK_H__
@@ -3513,6 +3502,7 @@ index 0000000..89972d7
 +#include "core.h"
 +
 +void rtw8192xb_rfk_rck(struct rtw89_dev *rtwdev);
++void rtw8192xb_wait_rx_mode(struct rtw89_dev *rtwdev);
 +void rtw8192xb_rfk_dack(struct rtw89_dev *rtwdev);
 +void rtw8192xb_rfk_rx_dck(struct rtw89_dev *rtwdev);
 +void rtw8192xb_rfk_iqk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx);

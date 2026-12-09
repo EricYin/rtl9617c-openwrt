@@ -345,17 +345,18 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  };
  
  struct rtw89_dpk_info {
-@@ -5597,6 +5616,9 @@ struct rtw89_dpk_info {
+@@ -5597,6 +5616,10 @@ struct rtw89_dpk_info {
  	struct rtw89_dpk_bkup_para bp[RTW89_DPK_RF_PATH][RTW89_DPK_BKUP_NUM];
  	u8 max_dpk_txagc[RTW89_DPK_RF_PATH];
  	u32 dpk_order[RTW89_DPK_RF_PATH];
 +	u32 bnd_dpd[RTW89_DPK_RF_PATH];
 +	u32 pwsf_df[RTW89_DPK_RF_PATH];
 +	u16 edpk_dgain_thrs;
++	bool edpk_en;
  };
  
  struct rtw89_fem_info {
-@@ -5703,6 +5725,7 @@ struct rtw89_agc_gaincode_set {
+@@ -5703,6 +5726,7 @@ struct rtw89_agc_gaincode_set {
  #define FA_TH_NUM 4
  #define TIA_LNA_OP1DB_NUM 8
  #define LNA_GAIN_NUM 7
@@ -363,7 +364,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  #define TIA_GAIN_NUM 2
  struct rtw89_dig_info {
  	struct rtw89_agc_gaincode_set cur_gaincode;
-@@ -5782,6 +5805,7 @@ struct rtw89_cfo_tracking_info {
+@@ -5782,6 +5806,7 @@ struct rtw89_cfo_tracking_info {
  	u8 x_cap_lb;
  	u8 x_cap_ub;
  	u8 lock_cnt;
@@ -371,7 +372,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  };
  
  enum rtw89_tssi_mode {
-@@ -6145,6 +6169,11 @@ struct rtw89_phy_bb_gain_info {
+@@ -6145,6 +6170,11 @@ struct rtw89_phy_bb_gain_info {
  	s8 lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][LNA_GAIN_NUM];
  	s8 tia_lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
  			[LNA_GAIN_NUM + 1]; /* TIA0_LNA0~6 + TIA1_LNA6 */
@@ -383,7 +384,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  	s8 rpl_ofst_20[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX];
  	s8 rpl_ofst_40[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
  		      [RTW89_BB_RXSC_NUM_40];
-@@ -8054,6 +8083,18 @@ struct rtw89_bb_ctx *rtw89_get_bb_ctx(st
+@@ -8054,6 +8084,18 @@ struct rtw89_bb_ctx *rtw89_get_bb_ctx(st
  	return &rtwdev->bbs[phy_idx];
  }
  
@@ -1469,3 +1470,44 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac.h
  	XTAL_SI_XREF_MODE = 0x0B,
  	XTAL_SI_PWR_CUT = 0x10,
  #define XTAL_SI_SMALL_PWR_CUT	BIT(0)
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -1493,6 +1493,28 @@ static void rtw89_ops_channel_switch_bea
+ 	wiphy_delayed_work_queue(hw->wiphy, &rtwvif_link->csa_beacon_work, 0);
+ }
+ 
++static int rtw89_ops_post_channel_switch(struct ieee80211_hw *hw,
++					 struct ieee80211_vif *vif,
++					 struct ieee80211_bss_conf *link_conf)
++{
++	struct rtw89_vif *rtwvif = vif_to_rtwvif(vif);
++	struct rtw89_dev *rtwdev = hw->priv;
++	struct rtw89_vif_link *rtwvif_link;
++
++	lockdep_assert_wiphy(hw->wiphy);
++
++	rtwvif_link = rtwvif->links[link_conf->link_id];
++	if (unlikely(!rtwvif_link)) {
++		rtw89_err(rtwdev, "post chsw: rtwvif link (link_id %u) is not active\n",
++			  link_conf->link_id);
++		return -ENOLINK;
++	}
++
++	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
++
++	return 0;
++}
++
+ static int rtw89_ops_remain_on_channel(struct ieee80211_hw *hw,
+ 				       struct ieee80211_vif *vif,
+ 				       struct ieee80211_channel *chan,
+@@ -2111,6 +2133,7 @@ const struct ieee80211_ops rtw89_ops = {
+ 	.unassign_vif_chanctx	= rtw89_ops_unassign_vif_chanctx,
+ 	.switch_vif_chanctx	= rtw89_ops_switch_vif_chanctx,
+ 	.channel_switch_beacon	= rtw89_ops_channel_switch_beacon,
++	.post_channel_switch	= rtw89_ops_post_channel_switch,
+ 	.remain_on_channel		= rtw89_ops_remain_on_channel,
+ 	.cancel_remain_on_channel	= rtw89_ops_cancel_remain_on_channel,
+ 	.set_sar_specs		= rtw89_ops_set_sar_specs,

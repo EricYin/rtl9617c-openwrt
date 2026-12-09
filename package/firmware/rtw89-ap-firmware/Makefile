@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtw89-ap-firmware
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_LICENSE:=Redistributable
 PKG_FLAGS:=nonshared

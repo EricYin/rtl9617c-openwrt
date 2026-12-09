@@ -246,7 +246,7 @@ static unsigned int taurus_gpio_startup_irq(struct irq_data *data)
 	WARN(irqd_get_trigger_type(data) == IRQ_TYPE_NONE,
 	     "irq type not set before enabling gpio irq %d", data->irq);
 
-	irq_gc_ack_clr_bit(data);
+	irq_gc_ack_set_bit(data);
 	irq_gc_mask_set_bit(data);
 	return 0;
 }
@@ -417,7 +417,7 @@ static int taurus_gpio_bank_probe(struct taurus_gpio_bank_info *info)
 	gc->chip_types[0].regs.mask		= TAURUS_GPIO_IE;
 	gc->chip_types[0].chip.name		= bank->label;
 	gc->chip_types[0].chip.irq_startup	= taurus_gpio_startup_irq;
-	gc->chip_types[0].chip.irq_ack		= irq_gc_ack_clr_bit;
+	gc->chip_types[0].chip.irq_ack		= irq_gc_ack_set_bit;
 	gc->chip_types[0].chip.irq_mask		= irq_gc_mask_clr_bit;
 	gc->chip_types[0].chip.irq_unmask	= irq_gc_mask_set_bit;
 	gc->chip_types[0].chip.irq_set_type	= taurus_gpio_set_irq_type;
@@ -430,7 +430,7 @@ static int taurus_gpio_bank_probe(struct taurus_gpio_bank_info *info)
 	gc->chip_types[1].regs.mask		= TAURUS_GPIO_IE;
 	gc->chip_types[1].chip.name		= bank->label;
 	gc->chip_types[1].chip.irq_startup	= taurus_gpio_startup_irq;
-	gc->chip_types[1].chip.irq_ack		= irq_gc_ack_clr_bit;
+	gc->chip_types[1].chip.irq_ack		= irq_gc_ack_set_bit;
 	gc->chip_types[1].chip.irq_mask		= irq_gc_mask_clr_bit;
 	gc->chip_types[1].chip.irq_unmask	= irq_gc_mask_set_bit;
 	gc->chip_types[1].chip.irq_set_type	= taurus_gpio_set_irq_type;

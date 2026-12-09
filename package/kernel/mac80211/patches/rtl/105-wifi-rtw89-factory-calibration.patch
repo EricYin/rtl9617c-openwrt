@@ -7,10 +7,10 @@ physical efuse DDV map.
 
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
-diff --git a/drivers/net/wireless/realtek/rtw89/Makefile b/drivers/net/wireless/realtek/rtw89/Makefile
-index a36e725..76172b1 100644
---- a/drivers/net/wireless/realtek/rtw89/Makefile
-+++ b/drivers/net/wireless/realtek/rtw89/Makefile
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/Makefile
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
 @@ -18,7 +18,8 @@ rtw89_core-y += core.o \
  		chan.o \
  		ser.o \
@@ -21,11 +21,11 @@ index a36e725..76172b1 100644
  
  rtw89_core-$(CONFIG_PM) += wow.o
  
-diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
-index 15e553d..81659a8 100644
---- a/drivers/net/wireless/realtek/rtw89/core.h
-+++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -6453,6 +6453,8 @@ struct rtw89_io_ops {
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6460,6 +6460,8 @@ struct rtw89_io_ops {
  			 u32 addr, u32 mask, u32 data);
  };
  
@@ -34,7 +34,7 @@ index 15e553d..81659a8 100644
  struct rtw89_dev {
  	struct ieee80211_hw *hw;
  	struct device *dev;
-@@ -6465,6 +6467,7 @@ struct rtw89_dev {
+@@ -6472,6 +6474,7 @@ struct rtw89_dev {
  	struct rtw89_hw_scan_info scan_info;
  	const struct rtw89_chip_info *chip;
  	const struct rtw89_chip_variant *variant;
@@ -42,11 +42,11 @@ index 15e553d..81659a8 100644
  	const struct rtw89_pci_info *pci_info;
  	const struct rtw89_rfe_parms *rfe_parms;
  	struct rtw89_hal hal;
-diff --git a/drivers/net/wireless/realtek/rtw89/efuse.c b/drivers/net/wireless/realtek/rtw89/efuse.c
-index 89d4b1b..9e238bd 100644
---- a/drivers/net/wireless/realtek/rtw89/efuse.c
-+++ b/drivers/net/wireless/realtek/rtw89/efuse.c
-@@ -137,6 +137,13 @@ static int rtw89_dump_physical_efuse_map_ddv(struct rtw89_dev *rtwdev, u8 *map,
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/efuse.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.c
+@@ -137,6 +137,13 @@ static int rtw89_dump_physical_efuse_map
  	return 0;
  }
  
@@ -60,10 +60,10 @@ index 89d4b1b..9e238bd 100644
  int rtw89_cnv_efuse_state_ax(struct rtw89_dev *rtwdev, bool idle)
  {
  	return 0;
-diff --git a/drivers/net/wireless/realtek/rtw89/efuse.h b/drivers/net/wireless/realtek/rtw89/efuse.h
-index a14a9df..2fcbfc4 100644
---- a/drivers/net/wireless/realtek/rtw89/efuse.h
-+++ b/drivers/net/wireless/realtek/rtw89/efuse.h
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/efuse.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.h
 @@ -23,6 +23,8 @@ struct rtw89_efuse_block_cfg {
  
  int rtw89_parse_efuse_map_ax(struct rtw89_dev *rtwdev);
@@ -73,12 +73,11 @@ index a14a9df..2fcbfc4 100644
  int rtw89_cnv_efuse_state_ax(struct rtw89_dev *rtwdev, bool idle);
  int rtw89_parse_efuse_map_be(struct rtw89_dev *rtwdev);
  int rtw89_parse_phycap_map_be(struct rtw89_dev *rtwdev);
-diff --git a/drivers/net/wireless/realtek/rtw89/rtw89_factory.c b/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
-new file mode 100644
-index 0000000..8d15e7d
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
+===================================================================
 --- /dev/null
-+++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
-@@ -0,0 +1,227 @@
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
+@@ -0,0 +1,307 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
 +#include <linux/nvmem-consumer.h>
@@ -160,14 +159,44 @@ index 0000000..8d15e7d
 +		}
 +
 +	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
-+		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_2G_NUM; j++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_2G_NUM; j++) {
 +			cal->tssi_mcs_2g[i][j] = (s8)blk[ofst++];
++			if (cal->tssi_mcs_2g[i][j] != (s8)0xff)
++				cal->tssi_valid = true;
++		}
 +
 +	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
-+		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_5G_NUM; j++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_5G_NUM; j++) {
 +			cal->tssi_mcs_5g[i][j] = (s8)blk[ofst++];
++			if (cal->tssi_mcs_5g[i][j] != (s8)0xff)
++				cal->tssi_valid = true;
++		}
 +
 +	ether_addr_copy(cal->mac, blk + RTW89_FACTORY_CAL_OFF_MAC);
++
++	cal->tssi_slope_5g_valid = false;
++	ofst = RTW89_FACTORY_CAL_OFF_DIFF;
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		memcpy(cal->tssi_gain_diff[i], blk + ofst,
++		       RTW89_FACTORY_TSSI_DIFF_NUM);
++		ofst += RTW89_FACTORY_TSSI_DIFF_NUM;
++	}
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		memcpy(cal->tssi_cw_diff[i], blk + ofst,
++		       RTW89_FACTORY_TSSI_DIFF_NUM);
++		ofst += RTW89_FACTORY_TSSI_DIFF_NUM;
++	}
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		for (j = RTW89_FACTORY_TSSI_CCK_NUM +
++			 RTW89_FACTORY_TSSI_MCS_2G_NUM;
++		     j < RTW89_FACTORY_TSSI_DIFF_NUM; j++) {
++			if (cal->tssi_gain_diff[i][j] ||
++			    cal->tssi_cw_diff[i][j]) {
++				cal->tssi_slope_5g_valid = true;
++				break;
++			}
++		}
++	}
 +
 +	ofst = RTW89_FACTORY_CAL_OFF_BW_DIFF;
 +	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
@@ -306,12 +335,61 @@ index 0000000..8d15e7d
 +	return cal->tssi_bw_diff[path][bw][group_1st];
 +}
 +EXPORT_SYMBOL(rtw89_factory_get_tssi_bw_diff);
-diff --git a/drivers/net/wireless/realtek/rtw89/rtw89_factory.h b/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
-new file mode 100644
-index 0000000..2454149
++
++bool rtw89_factory_has_tssi_slope_5g(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++
++	return cal && cal->valid && cal->tssi_slope_5g_valid;
++}
++EXPORT_SYMBOL(rtw89_factory_has_tssi_slope_5g);
++
++void rtw89_factory_get_tssi_slope(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 group_1st,
++				  u8 group_2nd, bool interp, bool is_cck,
++				  s8 *gain_diff, s8 *cw_diff)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++	u8 idx1, idx2;
++
++	*gain_diff = 0;
++	*cw_diff = 0;
++
++	if (!cal || !cal->valid || path >= RTW89_FACTORY_PATH_NUM)
++		return;
++
++	if (is_cck) {
++		if (group_1st >= RTW89_FACTORY_TSSI_CCK_NUM)
++			return;
++		*gain_diff = cal->tssi_gain_diff[path][group_1st];
++		*cw_diff = cal->tssi_cw_diff[path][group_1st];
++		return;
++	}
++
++	idx1 = RTW89_FACTORY_TSSI_CCK_NUM + group_1st;
++	if (idx1 >= RTW89_FACTORY_TSSI_DIFF_NUM)
++		return;
++
++	if (interp) {
++		idx2 = RTW89_FACTORY_TSSI_CCK_NUM + group_2nd;
++		if (idx2 < RTW89_FACTORY_TSSI_DIFF_NUM) {
++			*gain_diff = (cal->tssi_gain_diff[path][idx1] +
++				      cal->tssi_gain_diff[path][idx2]) / 2;
++			*cw_diff = (cal->tssi_cw_diff[path][idx1] +
++				    cal->tssi_cw_diff[path][idx2]) / 2;
++			return;
++		}
++	}
++
++	*gain_diff = cal->tssi_gain_diff[path][idx1];
++	*cw_diff = cal->tssi_cw_diff[path][idx1];
++}
++EXPORT_SYMBOL(rtw89_factory_get_tssi_slope);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
+===================================================================
 --- /dev/null
-+++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
-@@ -0,0 +1,44 @@
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
+@@ -0,0 +1,52 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
 +#ifndef __RTW89_FACTORY_H__
@@ -332,6 +410,7 @@ index 0000000..2454149
 +	bool valid;
 +	bool gain_valid;
 +	bool tssi_valid;
++	bool tssi_slope_5g_valid;
 +	u8 mac[ETH_ALEN];
 +	u8 xtal;
 +	u8 thermal[RTW89_FACTORY_PATH_NUM];
@@ -339,6 +418,8 @@ index 0000000..2454149
 +	s8 tssi_cck[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_CCK_NUM];
 +	s8 tssi_mcs_2g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_2G_NUM];
 +	s8 tssi_mcs_5g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_5G_NUM];
++	s8 tssi_gain_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
++	s8 tssi_cw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
 +	s8 tssi_bw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_BW_NUM]
 +		       [RTW89_FACTORY_TSSI_MCS_5G_NUM];
 +};
@@ -354,5 +435,10 @@ index 0000000..2454149
 +s8 rtw89_factory_get_tssi_bw_diff(struct rtw89_dev *rtwdev,
 +				  enum rtw89_rf_path path, u8 bw,
 +				  u8 group_1st, u8 group_2nd, bool interp);
++bool rtw89_factory_has_tssi_slope_5g(struct rtw89_dev *rtwdev);
++void rtw89_factory_get_tssi_slope(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 group_1st,
++				  u8 group_2nd, bool interp, bool is_cck,
++				  s8 *gain_diff, s8 *cw_diff);
 +
 +#endif

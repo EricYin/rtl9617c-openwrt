@@ -14,9 +14,9 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.c
 +
 +	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
 +
-+	/* On AP-FW eFEM boards (e.g. RFE 51/53/54), Linux regulatory/user
++	/* On AP-FW boards (RFE >= 50, e.g. RFE 50/51/53/54), Linux regulatory/user
 +	 * TX power caps are already applied to the by-rate table; the
-+	 * limit/RU-limit tables cap 2T 160 MHz well below board targets.
++	 * limit/RU-limit tables cap 2T well below board targets.
 +	 */
 +	if (rtw89_ap_fw_use_byr_txpwr(rtwdev)) {
 +		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, 0xd208,
@@ -82,7 +82,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
 +{
 +	return rtw89_is_ap_fw(rtwdev) &&
 +	       rtwdev->chip->chip_gen == RTW89_CHIP_AX &&
-+	       rtwdev->efuse.rfe_type >= 51;
++	       rtwdev->efuse.rfe_type >= 50;
 +}
 +
  static inline bool rtw89_is_rtl885xb(struct rtw89_dev *rtwdev)

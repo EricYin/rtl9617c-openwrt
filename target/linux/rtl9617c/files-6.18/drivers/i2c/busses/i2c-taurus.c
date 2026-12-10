@@ -77,6 +77,7 @@ struct taurus_i2c_data {
 	wait_queue_head_t	waitq;
 	spinlock_t		lock;
 	struct i2c_msg		*msg;
+	bool			nostop;
 	struct i2c_adapter	adapter;
 	struct pinctrl			*pinctrl;
 	struct pinctrl_state		*pins_default;
@@ -91,8 +92,6 @@ struct taurus_i2c_data {
 #define TAURUS_I2C_HSM_BUS_FREQ		3400000
 #define TAURUS_I2C_DEFAULT_TIMEOUT	1000
 #define TAURUS_I2C_DEFAULT_RETRIES	3
-
-#define TAURUS_I2C_M_NOSTOP	0x1000
 
 #define TAURUS_I2C_RECOVERY_US		5
 #define TAURUS_I2C_RECOVERY_CLOCKS	9
@@ -213,8 +212,7 @@ static void taurus_i2c_fsm(struct taurus_i2c_data *drv_data)
 
 			drv_data->bytes_left--;
 
-			if (drv_data->bytes_left ||
-			    (msg->flags & TAURUS_I2C_M_NOSTOP))
+			if (drv_data->bytes_left || drv_data->nostop)
 				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
 					      TAURUS_BIW_CTRL_READ);
 			else
@@ -229,8 +227,7 @@ static void taurus_i2c_fsm(struct taurus_i2c_data *drv_data)
 				      msg->buf[drv_data->byte_posn++]);
 			drv_data->bytes_left--;
 
-			if (drv_data->bytes_left ||
-			    (msg->flags & TAURUS_I2C_M_NOSTOP))
+			if (drv_data->bytes_left || drv_data->nostop)
 				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
 					      TAURUS_BIW_CTRL_WRITE);
 			else
@@ -246,8 +243,7 @@ static void taurus_i2c_fsm(struct taurus_i2c_data *drv_data)
 				      msg->buf[drv_data->byte_posn++]);
 			drv_data->bytes_left--;
 
-			if (drv_data->bytes_left ||
-			    (msg->flags & TAURUS_I2C_M_NOSTOP))
+			if (drv_data->bytes_left || drv_data->nostop)
 				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
 					      TAURUS_BIW_CTRL_WRITE);
 			else
@@ -272,6 +268,10 @@ static void taurus_i2c_fsm(struct taurus_i2c_data *drv_data)
 			if (drv_data->bytes_left)
 				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
 					      TAURUS_BIW_CTRL_READ);
+			else if (drv_data->nostop)
+				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
+					      TAURUS_BIW_CTRL_READ |
+					      TAURUS_BIW_CTRL_ACK_IN);
 			else
 				taurus_wr_reg(drv_data, TAURUS_BIW_CTRL,
 					      TAURUS_BIW_CTRL_READ |
@@ -331,11 +331,12 @@ static irqreturn_t taurus_i2c_intr(int irq, void *param)
 }
 
 static void taurus_i2c_prepare_for_io(struct taurus_i2c_data *drv_data,
-				      struct i2c_msg *msg)
+				      struct i2c_msg *msg, bool nostop)
 {
 	u32 dir = 0;
 
 	drv_data->msg = msg;
+	drv_data->nostop = nostop;
 	drv_data->byte_posn = 0;
 	drv_data->bytes_left = msg->len;
 	drv_data->aborting = 0;
@@ -384,7 +385,7 @@ static void taurus_i2c_wait_for_completion(struct taurus_i2c_data *drv_data)
 }
 
 static int taurus_i2c_execute_msg(struct taurus_i2c_data *drv_data,
-				  struct i2c_msg *msg)
+				  struct i2c_msg *msg, bool nostop)
 {
 	unsigned long flags;
 	int rc;
@@ -394,7 +395,7 @@ static int taurus_i2c_execute_msg(struct taurus_i2c_data *drv_data,
 
 	spin_lock_irqsave(&drv_data->lock, flags);
 
-	taurus_i2c_prepare_for_io(drv_data, msg);
+	taurus_i2c_prepare_for_io(drv_data, msg, nostop);
 
 	if (unlikely(msg->flags & I2C_M_NOSTART))
 		drv_data->state = TAURUS_I2C_STATE_WAITING_FOR_ADDR_2_ACK;
@@ -428,10 +429,7 @@ static int taurus_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 	int i, rc;
 
 	for (i = 0; i < num; i++) {
-		if (i < (num - 1))
-			msgs[i].flags |= TAURUS_I2C_M_NOSTOP;
-
-		rc = taurus_i2c_execute_msg(drv_data, &msgs[i]);
+		rc = taurus_i2c_execute_msg(drv_data, &msgs[i], i < (num - 1));
 		if (rc)
 			return rc;
 	}
@@ -589,8 +587,6 @@ static int taurus_i2c_of_config(struct taurus_i2c_data *drv_data,
 		drv_data->adapter.retries = TAURUS_I2C_DEFAULT_RETRIES;
 	else
 		drv_data->adapter.retries = retries;
-
-	drv_data->irq = irq_of_parse_and_map(np, 0);
 
 out:
 	return rc;

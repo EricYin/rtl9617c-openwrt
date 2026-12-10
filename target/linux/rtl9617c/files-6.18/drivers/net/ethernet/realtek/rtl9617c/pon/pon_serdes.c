@@ -101,9 +101,9 @@ static int rtl_pon_burst_polarity(struct rtl9617c_pon *pon, unsigned int page)
 
 static void rtl_pon_gearbox_release(struct rtl9617c_pon *pon)
 {
-	rtl_pon_update(pon->control, PSDS_GBOX_RESET_N, 0);
+	rtl_pon_ctrl_update(pon, PSDS_GBOX_RESET_N, 0);
 	msleep(1);
-	rtl_pon_update(pon->control, PSDS_GBOX_RESET_N, PSDS_GBOX_RESET_N);
+	rtl_pon_ctrl_update(pon, PSDS_GBOX_RESET_N, PSDS_GBOX_RESET_N);
 	msleep(100);
 	pon->gearbox_ready = true;
 }
@@ -228,11 +228,11 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	pon->pdc_configured = false;
 	pon->xgpon_pending_valid = false;
 	/* Original family deinit resets both data blocks before the new mode. */
-	rtl_pon_update(pon->control, BIT(8) | BIT(9), 0);
+	rtl_pon_ctrl_update(pon, BIT(8) | BIT(9), 0);
 	msleep(100);
 	pon->mode = mode;
 	rtl_pon_update(pon->optical_control, BIT(30), pon->los_invert << 30);
-	rtl_pon_update(pon->control, BIT(0), epon ? BIT(0) : 0);
+	rtl_pon_ctrl_update(pon, BIT(0), epon ? BIT(0) : 0);
 	if (epon)
 		rtl_pon_update(pon->epon_control, GENMASK(17, 16), configuration->epon_onu_mode << 16);
 	else
@@ -241,9 +241,9 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	rtl_pon_update(pon->serdes_init, PSDS_POWER, 0);
 	power_gated = true;
 	msleep(1);
-	rtl_pon_update(pon->control, PSDS_CSR_RESET_N, 0);
+	rtl_pon_ctrl_update(pon, PSDS_CSR_RESET_N, 0);
 	msleep(1);
-	rtl_pon_update(pon->control, PSDS_CSR_RESET_N, PSDS_CSR_RESET_N);
+	rtl_pon_ctrl_update(pon, PSDS_CSR_RESET_N, PSDS_CSR_RESET_N);
 	msleep(100);
 	rtl_pon_update(pon->mac + PSDS_MODE, GENMASK(10, 0), configuration->sds_mode);
 	udelay(10);

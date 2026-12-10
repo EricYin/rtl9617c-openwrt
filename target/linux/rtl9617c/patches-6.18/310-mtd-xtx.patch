@@ -1,3 +1,11 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] mtd: spinand: xtx: add support for XT26G02C SPI NAND
+
+Add the XTX XT26G02C (2 Gbit, 2048+128 page, 8-bit/512B ECC) SPI NAND
+flash device ID entry used on RTL9617C boards.
+
+Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
+---
 diff --git a/drivers/mtd/nand/spi/xtx.c b/drivers/mtd/nand/spi/xtx.c
 index 5915b37b4..5c40f024c 100644
 --- a/drivers/mtd/nand/spi/xtx.c

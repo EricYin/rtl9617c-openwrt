@@ -27,6 +27,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -1575,82 +1576,116 @@ static void te_audit_sync_bank_cfg_locked(struct rtl_te_flow *te)
 	}
 }
 
-static int te_audit_program_pol2_locked(struct rtl_te_flow *te)
+/*
+ * Program all non-allocated POL2 audit slots and the POL1 dummy sentinel.
+ * Acquires te->lock per slot to avoid holding an IRQ-off spinlock across
+ * 64 indirect register writes. Callers must hold te->audit_ctl_lock.
+ */
+static int te_audit_program_pol2(struct rtl_te_flow *te)
 {
 	u32 sentinel[3];
+	unsigned long flags;
 	unsigned int slot;
 	int ret;
 
+	spin_lock_irqsave(&te->lock, flags);
 	ret = te_group_depth_ready(te);
+	if (!ret)
+		ret = te_policer_ready(te);
+	if (!ret)
+		te_hostpol_pm_ready(te);
+	spin_unlock_irqrestore(&te->lock, flags);
 	if (ret)
 		return ret;
-	ret = te_policer_ready(te);
-	if (ret)
-		return ret;
-	te_hostpol_pm_ready(te);
 
 	for (slot = 0; slot < L3TE_POL_GRP_SLOTS; slot++) {
 		u32 kbps = 0;
 
-		if (test_bit(slot, te->group_slots))
-			continue;
-		if (slot > 0 && slot < RTL_TE_AUDIT_GROUPS)
-			kbps = te->audit[slot].ul_kbps;
-		else if (slot > RTL_TE_AUDIT_GROUPS)
-			kbps = te->audit[slot - RTL_TE_AUDIT_GROUPS].dl_kbps;
-
-		ret = te_audit_program_slot_locked(te, slot, kbps);
+		spin_lock_irqsave(&te->lock, flags);
+		if (!test_bit(slot, te->group_slots)) {
+			if (slot > 0 && slot < RTL_TE_AUDIT_GROUPS)
+				kbps = te->audit[slot].ul_kbps;
+			else if (slot > RTL_TE_AUDIT_GROUPS)
+				kbps = te->audit[slot - RTL_TE_AUDIT_GROUPS].dl_kbps;
+			ret = te_audit_program_slot_locked(te, slot, kbps);
+		}
+		spin_unlock_irqrestore(&te->lock, flags);
 		if (ret)
 			return ret;
+		cond_resched();
 	}
 
 	/* Ensure POL1 dummy sentinel slot is unlimited when pol1_dummy mode is used. */
 	te_policer_sentinel(sentinel);
+	spin_lock_irqsave(&te->lock, flags);
 	ret = te_pol_profile_write(te, L3TE_POL_FLOW_ACC,
 				   L3TE_POL_FLOW_IDX_BITS,
 				   RTL_TE_AUDIT_DUMMY_POL1, sentinel);
-	if (ret)
-		return ret;
-
-	te_audit_sync_bank_cfg_locked(te);
-	return 0;
+	if (!ret)
+		te_audit_sync_bank_cfg_locked(te);
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
 }
 
-static int te_audit_mib_sample_locked(struct rtl_te_flow *te)
+static int te_audit_mib_sample_group_locked(struct rtl_te_flow *te,
+					    unsigned int g, bool discard)
 {
 	u32 data[L3TE_POL_MIB_WORDS];
 	u64 cnt[RTL_TE_HOSTPOL_MIB_WORDS];
-	unsigned int g;
+	u64 dp, db;
 	int ret;
 
-	if (!te->audit_enabled)
-		return 0;
-
-	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-		u64 dp, db;
-
-		ret = te_hostpol_mib_read(te, L3TE_POL_MIB_GRP_BASE + g, data);
-		if (ret)
-			return ret;
+	ret = te_hostpol_mib_read(te, L3TE_POL_MIB_GRP_BASE + g, data);
+	if (ret)
+		return ret;
+	if (!discard) {
 		te_hostpol_mib_parse(data, cnt);
 		dp = cnt[0] > cnt[1] ? cnt[0] - cnt[1] : 0;
 		db = cnt[4] > cnt[5] ? cnt[4] - cnt[5] : 0;
 		te->audit[g].ul_pkts += dp;
 		te->audit[g].ul_bytes += db;
 		te->audit[g].ul_drop_pkts += cnt[1];
+	}
 
-		ret = te_hostpol_mib_read(te,
-					  L3TE_POL_MIB_GRP_BASE +
-					  RTL_TE_AUDIT_GROUPS + g,
-					  data);
-		if (ret)
-			return ret;
+	ret = te_hostpol_mib_read(te,
+				  L3TE_POL_MIB_GRP_BASE +
+				  RTL_TE_AUDIT_GROUPS + g,
+				  data);
+	if (ret)
+		return ret;
+	if (!discard) {
 		te_hostpol_mib_parse(data, cnt);
 		dp = cnt[0] > cnt[1] ? cnt[0] - cnt[1] : 0;
 		db = cnt[4] > cnt[5] ? cnt[4] - cnt[5] : 0;
 		te->audit[g].dl_pkts += dp;
 		te->audit[g].dl_bytes += db;
 		te->audit[g].dl_drop_pkts += cnt[1];
+	}
+	return 0;
+}
+
+/*
+ * Sample (or drain with discard=true) hardware POL2 MIBs one group at a time
+ * so te->lock is never held across 62 indirect hardware polls.
+ */
+static int te_audit_mib_sample_groups(struct rtl_te_flow *te, bool discard,
+				      bool force)
+{
+	unsigned long flags;
+	unsigned int g;
+	int ret = 0;
+
+	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
+		spin_lock_irqsave(&te->lock, flags);
+		if (!force && !te->audit_enabled) {
+			spin_unlock_irqrestore(&te->lock, flags);
+			return 0;
+		}
+		ret = te_audit_mib_sample_group_locked(te, g, discard);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			return ret;
+		cond_resched();
 	}
 	return 0;
 }
@@ -1684,33 +1719,37 @@ bool rtl_te_audit_use_pol1_dummy(struct rtl_te_flow *te)
 int rtl_te_audit_set_enabled(struct rtl_te_flow *te, bool enable)
 {
 	unsigned long flags;
+	bool was_enabled;
 	int ret = 0;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->audit_ctl_lock);
+	was_enabled = READ_ONCE(te->audit_enabled);
 	if (enable) {
-		ret = te_audit_program_pol2_locked(te);
+		ret = te_audit_program_pol2(te);
 		if (!ret) {
+			if (!was_enabled) {
+				/* Drain stale hardware MIB counts only on false -> true transition. */
+				te_audit_mib_sample_groups(te, true, true);
+			}
+			spin_lock_irqsave(&te->lock, flags);
 			WRITE_ONCE(te->audit_enabled, true);
-			/* Drain any stale hardware MIB counts on activation. */
-			te_audit_mib_sample_locked(te);
-		}
-	} else {
-		if (te->audit_enabled)
-			te_audit_mib_sample_locked(te);
-		WRITE_ONCE(te->audit_enabled, false);
-	}
-	spin_unlock_irqrestore(&te->lock, flags);
-
-	if (!ret) {
-		if (enable)
+			spin_unlock_irqrestore(&te->lock, flags);
 			schedule_delayed_work(&te->audit_poll_work,
 					      msecs_to_jiffies(RTL_TE_AUDIT_POLL_SEC * 1000u));
-		else
-			cancel_delayed_work_sync(&te->audit_poll_work);
+		}
+	} else {
+		spin_lock_irqsave(&te->lock, flags);
+		was_enabled = te->audit_enabled;
+		WRITE_ONCE(te->audit_enabled, false);
+		spin_unlock_irqrestore(&te->lock, flags);
+		cancel_delayed_work_sync(&te->audit_poll_work);
+		if (was_enabled)
+			te_audit_mib_sample_groups(te, false, true);
 	}
+	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 
@@ -1740,6 +1779,7 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 	    dl_kbps > L3TE_POL_RATE_MAX_KBPS)
 		return -EINVAL;
 
+	mutex_lock(&te->audit_ctl_lock);
 	spin_lock_irqsave(&te->lock, flags);
 	ret = te_group_depth_ready(te);
 	if (!ret)
@@ -1764,6 +1804,7 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 		}
 	}
 	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 
@@ -1776,10 +1817,13 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->audit_ctl_lock);
 	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-		if (!te->audit[g].ul_kbps && !te->audit[g].dl_kbps)
+		spin_lock_irqsave(&te->lock, flags);
+		if (!te->audit[g].ul_kbps && !te->audit[g].dl_kbps) {
+			spin_unlock_irqrestore(&te->lock, flags);
 			continue;
+		}
 		if (!test_bit(g, te->group_slots)) {
 			int r = te_audit_program_slot_locked(te, g, 0);
 			if (!ret && r)
@@ -1794,57 +1838,62 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 		}
 		te->audit[g].ul_kbps = 0;
 		te->audit[g].dl_kbps = 0;
+		spin_unlock_irqrestore(&te->lock, flags);
+		cond_resched();
 	}
+	spin_lock_irqsave(&te->lock, flags);
 	te_audit_sync_bank_cfg_locked(te);
 	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 
 int rtl_te_audit_mib_sample(struct rtl_te_flow *te)
 {
-	unsigned long flags;
-	int ret;
-
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
-	ret = te_audit_mib_sample_locked(te);
-	spin_unlock_irqrestore(&te->lock, flags);
-	return ret;
+	return te_audit_mib_sample_groups(te, false, false);
 }
 
 int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 {
 	unsigned long flags;
 	unsigned int g;
-	int ret;
+	int ret = 0;
 
 	if (!te)
 		return -EINVAL;
 	if (grp >= (int)RTL_TE_AUDIT_GROUPS || grp == 0)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
-	ret = te_audit_mib_sample_locked(te);
-	if (!ret) {
-		if (grp < 0) {
-			for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-				te->audit[g].ul_pkts = 0;
-				te->audit[g].ul_bytes = 0;
-				te->audit[g].dl_pkts = 0;
-				te->audit[g].dl_bytes = 0;
-				te->audit[g].ul_drop_pkts = 0;
-				te->audit[g].dl_drop_pkts = 0;
-			}
-		} else {
-			te->audit[grp].ul_pkts = 0;
-			te->audit[grp].ul_bytes = 0;
-			te->audit[grp].dl_pkts = 0;
-			te->audit[grp].dl_bytes = 0;
-			te->audit[grp].ul_drop_pkts = 0;
-			te->audit[grp].dl_drop_pkts = 0;
+	if (grp < 0) {
+		ret = te_audit_mib_sample_groups(te, true, false);
+		if (ret)
+			return ret;
+		spin_lock_irqsave(&te->lock, flags);
+		for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
+			te->audit[g].ul_pkts = 0;
+			te->audit[g].ul_bytes = 0;
+			te->audit[g].dl_pkts = 0;
+			te->audit[g].dl_bytes = 0;
+			te->audit[g].ul_drop_pkts = 0;
+			te->audit[g].dl_drop_pkts = 0;
 		}
+		spin_unlock_irqrestore(&te->lock, flags);
+		return 0;
+	}
+
+	spin_lock_irqsave(&te->lock, flags);
+	if (te->audit_enabled)
+		ret = te_audit_mib_sample_group_locked(te, (unsigned int)grp, true);
+	if (!ret) {
+		te->audit[grp].ul_pkts = 0;
+		te->audit[grp].ul_bytes = 0;
+		te->audit[grp].dl_pkts = 0;
+		te->audit[grp].dl_bytes = 0;
+		te->audit[grp].ul_drop_pkts = 0;
+		te->audit[grp].dl_drop_pkts = 0;
 	}
 	spin_unlock_irqrestore(&te->lock, flags);
 	return ret;
@@ -3523,18 +3572,28 @@ static int te_parse_mac(const char *token, u8 mac[RTL_TE_HOSTPOL_ALEN])
 static int rtl_te_hostpol_show(struct seq_file *s, void *unused)
 {
 	struct rtl_te_flow *te = s->private;
+	struct rtl_te_hostpol *snap;
 	unsigned long flags;
-	unsigned int i;
+	unsigned int i, used, vmeters;
+
+	snap = kmalloc_array(RTL_TE_HOSTPOL_ENTRIES, sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
 
 	spin_lock_irqsave(&te->lock, flags);
+	used = te_hostpol_used(te);
+	vmeters = te_hostpol_vmeters_used(te);
+	memcpy(snap, te->hostpol, sizeof(te->hostpol));
+	spin_unlock_irqrestore(&te->lock, flags);
+
 	seq_printf(s, "hostpol: %u/%u entries, %u/%u vmeters\n",
-		   te_hostpol_used(te), RTL_TE_HOSTPOL_ENTRIES,
-		   te_hostpol_vmeters_used(te), RTL_TE_HOSTPOL_VMETERS);
+		   used, RTL_TE_HOSTPOL_ENTRIES,
+		   vmeters, RTL_TE_HOSTPOL_VMETERS);
 	seq_printf(s, "  reserved pol1 0x%02x..0x%02x, flow pol1 0..0x%02x\n",
 		   RTL_TE_HOSTPOL_SLOT_BASE, RTL_TE_HOSTPOL_SLOT_END,
 		   RTL_TE_FLOW_SLOT_COUNT - 1u);
 	for (i = 0; i < RTL_TE_HOSTPOL_ENTRIES; i++) {
-		const struct rtl_te_hostpol *h = &te->hostpol[i];
+		const struct rtl_te_hostpol *h = &snap[i];
 		const u8 *in_vm = &h->vmeter[RTL_TE_HOSTPOL_DIR_INGRESS];
 		const u8 *eg_vm = &h->vmeter[RTL_TE_HOSTPOL_DIR_EGRESS];
 
@@ -3556,7 +3615,7 @@ static int rtl_te_hostpol_show(struct seq_file *s, void *unused)
 			   h->last_delta[RTL_TE_HOSTPOL_DIR_INGRESS],
 			   h->last_delta[RTL_TE_HOSTPOL_DIR_EGRESS]);
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
+	kfree(snap);
 	return 0;
 }
 
@@ -3749,9 +3808,10 @@ static int rtl_te_audit_show(struct seq_file *s, void *unused)
 	if (!snap)
 		return -ENOMEM;
 
+	if (READ_ONCE(te->audit_enabled))
+		rtl_te_audit_mib_sample(te);
+
 	spin_lock_irqsave(&te->lock, flags);
-	if (te->audit_enabled)
-		te_audit_mib_sample_locked(te);
 	en = te->audit_enabled;
 	g64 = te->group64_ready;
 	pol_rdy = te->policer_ready;
@@ -3846,21 +3906,31 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 			return -EINVAL;
 		ret = rtl_te_audit_mib_clear(te, (int)val);
 	} else if (!strcmp(cmd, "mode") && ntok == 1) {
+		bool en;
+
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
 			return -EINVAL;
+		mutex_lock(&te->audit_ctl_lock);
 		spin_lock_irqsave(&te->lock, flags);
 		te->audit_pol2_cfg = (val != 0);
-		if (te->audit_enabled)
-			ret = te_audit_program_pol2_locked(te);
+		en = te->audit_enabled;
 		spin_unlock_irqrestore(&te->lock, flags);
+		if (en)
+			ret = te_audit_program_pol2(te);
+		mutex_unlock(&te->audit_ctl_lock);
 	} else if (!strcmp(cmd, "pol1_dummy") && ntok == 1) {
+		bool en;
+
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
 			return -EINVAL;
+		mutex_lock(&te->audit_ctl_lock);
 		spin_lock_irqsave(&te->lock, flags);
 		WRITE_ONCE(te->audit_pol1_dummy, val != 0);
-		if (te->audit_enabled)
-			ret = te_audit_program_pol2_locked(te);
+		en = te->audit_enabled;
 		spin_unlock_irqrestore(&te->lock, flags);
+		if (en)
+			ret = te_audit_program_pol2(te);
+		mutex_unlock(&te->audit_ctl_lock);
 	} else {
 		ret = -EINVAL;
 	}
@@ -3930,6 +4000,7 @@ int rtl_te_flow_init(struct rtl9617c_ni *ni)
 	spin_lock_init(&te->lock);
 	spin_lock_init(&te->dos_l3_lock);
 	spin_lock_init(&te->dos_l2_lock);
+	mutex_init(&te->audit_ctl_lock);
 	INIT_DELAYED_WORK(&te->audit_poll_work, te_audit_poll_work_fn);
 	/* Reserve the host policing window (0xA0..0xFF) plus the unthrottled
 	 * POL1 dummy sentinel (0x9F) in the shared POL1 bitmap.
@@ -3969,8 +4040,10 @@ void rtl_te_flow_exit(struct rtl9617c_ni *ni)
 	struct rtl_te_flow *te = &ni->te;
 	unsigned int flow, group, host;
 
+	mutex_lock(&te->audit_ctl_lock);
 	WRITE_ONCE(te->audit_enabled, false);
 	cancel_delayed_work_sync(&te->audit_poll_work);
+	mutex_unlock(&te->audit_ctl_lock);
 	te_flow_debugfs_exit(te);
 	/* POL1 0xA0..0xFF is reserved for host policing and is always marked,
 	 * so only the flow half of the bitmap says anything about leaks.

@@ -1,10 +1,10 @@
-src-git packages https://git.openwrt.org/feed/packages.git
-src-git luci https://git.openwrt.org/project/luci.git
-src-git routing https://git.openwrt.org/feed/routing.git
-src-git telephony https://git.openwrt.org/feed/telephony.git
-src-git video https://github.com/openwrt/video.git
-src-git kenzok8 https://github.com/kenzok8/openwrt-packages.git^17d58810c2a827c51a97e5858d1b1e0559bae63d
-src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
+src-git packages https://git.openwrt.org/feed/packages.git^29ddb79f928677fe7f3b7ddd2a75b280b89ea334
+src-git luci https://git.openwrt.org/project/luci.git^12a630342bcd0ee5bdc16607f8a53d5b7d4acd83
+src-git routing https://git.openwrt.org/feed/routing.git^ea8633da9c461a9bdc62a0323439d31180762e03
+src-git telephony https://git.openwrt.org/feed/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
+src-git video https://github.com/openwrt/video.git^cad79c97f6aa54949a9a5846a8fb69924bc034e8
+# Track rtl9617c-packages main during development; replace ';main' with '^<40-char-sha>' when tagging a release.
+src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git;main
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
 #src-link custom /usr/src/openwrt/custom-feed

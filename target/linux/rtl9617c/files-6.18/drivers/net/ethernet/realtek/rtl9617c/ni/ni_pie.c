@@ -18,6 +18,7 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -39,11 +40,14 @@ static inline void pie_write(struct rtl_te_flow *te, u32 reg, u32 val)
 	regmap_write(te->regs, reg, val);
 }
 
+/* Cap indirect VOQ map poll under IRQ-off spinlock to 200 us per entry. */
+#define PIE_VOQ_MAP_POLL_MAX		200u
+
 static int pie_voq_map_wait(struct rtl_te_flow *te)
 {
 	unsigned int i;
 
-	for (i = 0; i < L3TE_IND_POLL_MAX; i++) {
+	for (i = 0; i < PIE_VOQ_MAP_POLL_MAX; i++) {
 		if (!(pie_read(te, L3TE_PIE_VOQ_MAP_ACC) & L3TE_IND_BUSY))
 			return 0;
 		udelay(1);
@@ -127,97 +131,130 @@ static int pie_hw_reset(struct rtl_te_flow *te)
 	pie_write(te, L3FE_HS_AQM_MID, 65536U);
 	pie_write(te, L3FE_HS_AQM_BIG, 524288U);
 	pie_write(te, L3FE_HS_AQM_INTER, L3FE_HS_AQM_INTER_DEFAULT);
+	spin_unlock_irqrestore(&te->lock, flags);
 
 	for (lpid = 0; lpid < 32U && !ret; lpid++) {
-		for (cos = 0; cos < 8U && !ret; cos++)
+		for (cos = 0; cos < 8U && !ret; cos++) {
+			spin_lock_irqsave(&te->lock, flags);
 			ret = pie_voq_map_write_locked(te, lpid, cos, 0, false);
+			spin_unlock_irqrestore(&te->lock, flags);
+		}
+		cond_resched();
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
 	return ret;
 }
+
+struct pie_show_snap {
+	u32 glb;
+	u32 aqm_set;
+	u32 aqm_mid;
+	u32 aqm_big;
+	u32 aqm_inter;
+	u32 port_en[4];
+	u32 buff[L3TE_PIE_POOLS];
+	u32 ab[L3TE_PIE_POOLS];
+	u32 ceil[L3TE_PIE_POOLS];
+	u32 burst[L3TE_PIE_POOLS];
+	u32 mean[L3TE_PIE_POOLS];
+	u32 qfull[L3TE_PIE_POOLS];
+	u32 qstate[L3TE_PIE_POOLS];
+	u32 qdelay[L3TE_PIE_VOQS];
+	u32 accu[L3TE_PIE_VOQS];
+	u32 target[L3TE_PIE_VOQS];
+	u32 svc_rate[L3TE_PIE_VOQS];
+	u32 peak[L3TE_PIE_VOQS];
+};
 
 static int pie_show(struct seq_file *s, void *unused)
 {
 	struct rtl_te_flow *te = s->private;
+	struct pie_show_snap *snap;
 	unsigned long flags;
-	u32 glb, aqm_set, aqm_mid, aqm_big, aqm_inter, port_en[4];
-	u32 buff[3], ab[3], ceil[3], burst[3], mean[3], qfull[3];
-	u32 qstate[3], qdelay[L3TE_PIE_VOQS], accu[L3TE_PIE_VOQS];
-	u32 target[L3TE_PIE_VOQS], svc_rate[L3TE_PIE_VOQS], peak[L3TE_PIE_VOQS];
-	u8 mapped_voq[32 * 8];
-	bool mapped_en[32 * 8];
 	unsigned int i, p, v;
 
+	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+
 	spin_lock_irqsave(&te->lock, flags);
-	glb = pie_read(te, L3TE_TE_GLB_CTRL);
-	aqm_set = pie_read(te, L3FE_HS_AQM_SET);
-	aqm_mid = pie_read(te, L3FE_HS_AQM_MID);
-	aqm_big = pie_read(te, L3FE_HS_AQM_BIG);
-	aqm_inter = pie_read(te, L3FE_HS_AQM_INTER);
+	snap->glb = pie_read(te, L3TE_TE_GLB_CTRL);
+	snap->aqm_set = pie_read(te, L3FE_HS_AQM_SET);
+	snap->aqm_mid = pie_read(te, L3FE_HS_AQM_MID);
+	snap->aqm_big = pie_read(te, L3FE_HS_AQM_BIG);
+	snap->aqm_inter = pie_read(te, L3FE_HS_AQM_INTER);
 	for (i = 0; i < 4; i++)
-		port_en[i] = pie_read(te, L3TE_PIE_WRED_PORT_EN(i));
+		snap->port_en[i] = pie_read(te, L3TE_PIE_WRED_PORT_EN(i));
 
 	for (p = 0; p < L3TE_PIE_POOLS; p++) {
-		buff[p] = pie_read(te, L3TE_PIE_BUFF_THRESH(p)) & 0x1fffffU;
-		ab[p] = pie_read(te, L3TE_PIE_AB_VAL(p));
-		ceil[p] = pie_read(te, L3TE_PIE_DP_CEIL(p)) & 0x0fffffffU;
-		burst[p] = pie_read(te, L3TE_PIE_DP_BURST(p)) & 0x1fffffU;
-		mean[p] = pie_read(te, L3TE_PIE_MEAN_PKT(p)) & 0xfU;
-		qfull[p] = pie_read(te, L3TE_PIE_QFULL_THRESH(p)) & 0x1fffffU;
+		snap->buff[p] = pie_read(te, L3TE_PIE_BUFF_THRESH(p)) & 0x1fffffU;
+		snap->ab[p] = pie_read(te, L3TE_PIE_AB_VAL(p));
+		snap->ceil[p] = pie_read(te, L3TE_PIE_DP_CEIL(p)) & 0x0fffffffU;
+		snap->burst[p] = pie_read(te, L3TE_PIE_DP_BURST(p)) & 0x1fffffU;
+		snap->mean[p] = pie_read(te, L3TE_PIE_MEAN_PKT(p)) & 0xfU;
+		snap->qfull[p] = pie_read(te, L3TE_PIE_QFULL_THRESH(p)) & 0x1fffffU;
 		pie_write(te, L3TE_PIE_STATUS_SEL, p);
-		qstate[p] = pie_read(te, L3TE_PIE_QSTATE);
+		snap->qstate[p] = pie_read(te, L3TE_PIE_QSTATE);
 	}
 
 	for (v = 0; v < L3TE_PIE_VOQS; v++) {
-		target[v] = pie_read(te, L3TE_PIE_LAT_TARGET(v, 0)) & 0x1fffffU;
-		svc_rate[v] = pie_read(te, L3TE_PIE_MAX_SVC_RATE(v));
-		peak[v] = pie_read(te, L3TE_PIE_PEAK_RATE(v));
+		snap->target[v] = pie_read(te, L3TE_PIE_LAT_TARGET(v, 0)) & 0x1fffffU;
+		snap->svc_rate[v] = pie_read(te, L3TE_PIE_MAX_SVC_RATE(v));
+		snap->peak[v] = pie_read(te, L3TE_PIE_PEAK_RATE(v));
 		pie_write(te, L3TE_PIE_STATUS_SEL, (v << 4) | (v << 12));
-		qdelay[v] = pie_read(te, L3TE_PIE_CURR_QDELAY) & 0x1fffffU;
-		accu[v] = pie_read(te, L3TE_PIE_CURR_ACCU_BYTES) & 0x1fffffU;
+		snap->qdelay[v] = pie_read(te, L3TE_PIE_CURR_QDELAY) & 0x1fffffU;
+		snap->accu[v] = pie_read(te, L3TE_PIE_CURR_ACCU_BYTES) & 0x1fffffU;
 	}
 	pie_write(te, L3TE_PIE_STATUS_SEL, 0);
-
-	for (i = 0; i < 32 * 8; i++) {
-		mapped_voq[i] = 0;
-		mapped_en[i] = false;
-		pie_voq_map_read_locked(te, i >> 3, i & 7,
-					&mapped_voq[i], &mapped_en[i]);
-	}
 	spin_unlock_irqrestore(&te->lock, flags);
 
 	seq_printf(s,
 		   "mode=%s cm_selection=%u wred_en=%u ecn=%u aqm_set=0x%08x aqm_mid=%u aqm_big=%u aqm_inter=0x%08x\n",
-		   (glb & L3TE_GLB_CTRL_CM_SEL_PIE) ? "pie" : "wred",
-		   !!(glb & L3TE_GLB_CTRL_CM_SEL_PIE),
-		   !!(glb & L3TE_GLB_CTRL_WRED_EN),
-		   !!(glb & L3TE_GLB_CTRL_MARK_ECN_EN),
-		   aqm_set, aqm_mid, aqm_big, aqm_inter);
+		   (snap->glb & L3TE_GLB_CTRL_CM_SEL_PIE) ? "pie" : "wred",
+		   !!(snap->glb & L3TE_GLB_CTRL_CM_SEL_PIE),
+		   !!(snap->glb & L3TE_GLB_CTRL_WRED_EN),
+		   !!(snap->glb & L3TE_GLB_CTRL_MARK_ECN_EN),
+		   snap->aqm_set, snap->aqm_mid, snap->aqm_big, snap->aqm_inter);
 	seq_printf(s, "port_en=%08x %08x %08x %08x\n",
-		   port_en[0], port_en[1], port_en[2], port_en[3]);
+		   snap->port_en[0], snap->port_en[1],
+		   snap->port_en[2], snap->port_en[3]);
 
 	for (p = 0; p < L3TE_PIE_POOLS; p++)
 		seq_printf(s,
 			   "pool[%u] buff=%u a=%u b=%u dp_ceil=0x%x burst_us=%u mean_log2=%u qfull=%u qstate=0x%08x\n",
-			   p, buff[p], ab[p] & 0x3fU, (ab[p] >> 6) & 0x3ffU,
-			   ceil[p], burst[p], mean[p], qfull[p], qstate[p]);
+			   p, snap->buff[p], snap->ab[p] & 0x3fU,
+			   (snap->ab[p] >> 6) & 0x3ffU,
+			   snap->ceil[p], snap->burst[p], snap->mean[p],
+			   snap->qfull[p], snap->qstate[p]);
 
 	for (v = 0; v < L3TE_PIE_VOQS; v++) {
-		u32 st0 = (qstate[0] >> (v * 2)) & 0x3U;
+		u32 st0 = (snap->qstate[0] >> (v * 2)) & 0x3U;
 		const char *sname = st0 == 1 ? "ACTIVE" :
 				    st0 >= 2 ? "QUIESCENT" : "INACTIVE";
 
 		seq_printf(s,
 			   "voq[%2u] state=%s target_us=%u svc_bps=%u peak_bps=%u qdelay_us=%u accu_bytes=%u\n",
-			   v, sname, target[v], svc_rate[v], peak[v],
-			   qdelay[v], accu[v]);
+			   v, sname, snap->target[v], snap->svc_rate[v],
+			   snap->peak[v], snap->qdelay[v], snap->accu[v]);
 	}
 
+	kfree(snap);
+
 	for (i = 0; i < 32 * 8; i++) {
-		if (!mapped_en[i])
-			continue;
-		seq_printf(s, "map lpid=%u cos=%u pie_voq=%u\n",
-			   i >> 3, i & 7, mapped_voq[i]);
+		u8 mapped_voq = 0;
+		bool mapped_en = false;
+		int ret;
+
+		spin_lock_irqsave(&te->lock, flags);
+		ret = pie_voq_map_read_locked(te, i >> 3, i & 7,
+					      &mapped_voq, &mapped_en);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			break;
+		if (mapped_en)
+			seq_printf(s, "map lpid=%u cos=%u pie_voq=%u\n",
+				   i >> 3, i & 7, mapped_voq);
+		if ((i & 7) == 7)
+			cond_resched();
 	}
 	return 0;
 }

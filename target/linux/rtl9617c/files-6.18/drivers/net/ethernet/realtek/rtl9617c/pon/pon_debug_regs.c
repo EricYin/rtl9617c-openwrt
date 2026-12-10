@@ -141,15 +141,23 @@ static int pon_regs_show(struct seq_file *m, void *unused)
 		   ARRAY_SIZE(pon_reg_windows));
 	for (i = 0; i < ARRAY_SIZE(pon_reg_windows); i++) {
 		w = &pon_reg_windows[i];
-		base = pon_reg_base(pon, w->block);
-		if (!base)
-			continue;
 		if (w->modes && !(w->modes & mask))
 			continue;
 		if (!pon_reg_gate_ready(pon, w->gate)) {
 			seq_printf(m, "%s: n/a (in reset)\n", w->name);
 			continue;
 		}
+		if (w->block == PON_REG_CONTROL) {
+			seq_printf(m, "%s:", w->name);
+			for (offset = w->first; offset <= w->last; offset += 4)
+				seq_printf(m, " %04x=%08x", offset,
+					   rtl_pon_ctrl_read(pon));
+			seq_puts(m, "\n");
+			continue;
+		}
+		base = pon_reg_base(pon, w->block);
+		if (!base)
+			continue;
 		seq_printf(m, "%s:", w->name);
 		for (offset = w->first; offset <= w->last; offset += 4)
 			seq_printf(m, " %04x=%08x", offset, readl(base + offset));

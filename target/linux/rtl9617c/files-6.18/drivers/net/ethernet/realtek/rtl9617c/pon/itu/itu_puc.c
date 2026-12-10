@@ -134,7 +134,7 @@ int rtl_puc_itu_configure(struct rtl9617c_pon *pon, const struct rtl_dq_io *io)
 		pon->mode == RTL_PON_GPON ? 220 : 1024);
 	if (ret)
 		return ret;
-	rtl_pon_update(pon->control, BIT(8), BIT(8));
+	rtl_pon_ctrl_update(pon, BIT(8), BIT(8));
 	udelay(500);
 	ret = readl_poll_timeout(pon->mac + BM_STATUS, status, status & BIT(0), 1, 100000);
 	if (ret)

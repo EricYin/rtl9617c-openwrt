@@ -20,3 +20,5 @@ if [ -w "$POLICY/scaling_governor" ] && [ -r "$POLICY/scaling_available_frequenc
 			;;
 	esac
 fi
+
+exit 0

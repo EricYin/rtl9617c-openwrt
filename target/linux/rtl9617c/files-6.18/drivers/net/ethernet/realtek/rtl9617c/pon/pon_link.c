@@ -64,7 +64,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 	ssize_t size;
 
 	mutex_lock(&pon->lock);
-	control = readl(pon->control);
+	control = rtl_pon_ctrl_read(pon);
 	if (!(control & PON_EPON_MODE)) {
 		size = sysfs_emit(buf, "family=gpon control=%08x serdes_reset_n=%u register_reset_n=%u\n",
 			control, !!(control & BIT(1)), !!(control & BIT(2)));

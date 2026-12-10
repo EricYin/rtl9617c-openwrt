@@ -204,7 +204,7 @@ int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 	const struct rtl_dq_io io = {pon, rtl_xgpon_read, rtl_xgpon_write, rtl_xgpon_indirect};
 	struct rtl_xgpon_mac_saved *saved;
 	const char *stage = "snapshot";
-	u32 control, gpon;
+	u32 gpon;
 	int ret;
 
 	lockdep_assert_held(&pon->control_lock);
@@ -250,17 +250,16 @@ int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 	stage = "reset";
 	writel(0, pon->mac + RTL_XGTC_400C);
 	rtl_pon_update(pon->top_irq + 4, BIT(0), 0);
-	control = readl(pon->control) & ~0x300U;
 	gpon = readl(pon->gpon_control) & ~7U;
 	writel(gpon, pon->gpon_control);
-	writel(control, pon->control);
+	rtl_pon_ctrl_update(pon, 0x300U, 0);
 	msleep(phy ? 1 : 20);
 	if (phy) {
 		ret = rtl_pon_serdes_restart_locked(pon);
 		pon->serdes_error = ret;
 	}
 	writel(gpon | 7, pon->gpon_control);
-	writel(control | 0x300, pon->control);
+	rtl_pon_ctrl_update(pon, 0x300U, 0x300U);
 	msleep(10);
 	writel(gpon | 5, pon->gpon_control);
 	msleep(10);
@@ -398,9 +397,9 @@ void rtl_pon_xgpon_recovery(struct work_struct *work)
 			ret = readl_poll_timeout(pon->mac + RTL_XGTC_4004, status, !(status & BIT(31)), 10, 150000);
 			if (ret) goto retry;
 		}
-		rtl_pon_update(pon->control, BIT(8), 0);
+		rtl_pon_ctrl_update(pon, BIT(8), 0);
 		msleep(5);
-		rtl_pon_update(pon->control, BIT(8), BIT(8));
+		rtl_pon_ctrl_update(pon, BIT(8), BIT(8));
 		msleep(5);
 		ret = __rtl_pon_puc_configure(pon);
 		if (ret) goto retry;

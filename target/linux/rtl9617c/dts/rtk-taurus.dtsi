@@ -101,15 +101,19 @@
 
 	thermal-zones {
 		cpu-thermal {
-			polling-delay-passive = <500>;
 			polling-delay = <3000>;
 			thermal-sensors = <&cpu_thermal>;
 
 			trips {
-				cpu_passive: cpu-passive {
+				/*
+				 * Fixed 0.92 V CPU rail: passive cpufreq throttling is
+				 * intentionally omitted (see target/linux/rtl9617c/README.md).
+				 * Mark 105 C as a non-throttling "hot" warning trip.
+				 */
+				cpu_hot: cpu-hot {
 					temperature = <105000>;
 					hysteresis = <5000>;
-					type = "passive";
+					type = "hot";
 				};
 				cpu_crit: cpu-crit {
 					temperature = <120000>;
@@ -166,7 +170,7 @@
 		ranges;
 
 		soc_id: soc {
-			compatible = "realtek,taurus-soc";
+			compatible = "realtek,taurus-soc", "syscon";
 			reg = <0 0xf4320000 0 0x1000>;
 		};
 
@@ -423,7 +427,7 @@
 
 		watchdog: watchdog@f432901c {
 			compatible = "realtek,taurus-wdt";
-			reg = <0 0xf432901c 0 0x30>,
+			reg = <0 0xf432901c 0 0x34>,
 			      <0 0xf43200c0 0 0x4>;
 			interrupt-parent = <&per_ictl>;
 			interrupts = <TAURUS_IRQ_PER_WDT>;

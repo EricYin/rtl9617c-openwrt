@@ -1,4 +1,4 @@
-From: Antigravity <dev@rtl9617c>
+From: crysister <37686966+crysister@users.noreply.github.com>
 Subject: [PATCH] netfilter: flowtable: trim L2 padding and orphan skb on fast path
 
 Short IP packets received over Ethernet (such as 40-byte pure TCP ACKs
@@ -23,6 +23,8 @@ trailing L2 padding after nf_flow_encap_pop() using pskb_trim_rcsum(),
 preserving BIG TCP GSO handling.  Also call skb_orphan() in
 nf_flow_queue_xmit(), matching nf_flow_xmit_xfrm() and ip_rcv_core(), so
 socket ownership from TUN/local ingress does not leak into egress TX.
+
+Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
 ---
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c

@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/i2c.h>
 #include <linux/etherdevice.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
@@ -164,6 +165,23 @@ static ssize_t factory_serial_number_show(struct device *dev,
 }
 DEVICE_ATTR_RO(factory_serial_number);
 
+#define RTL_PON_FACTORY_STRING_ATTR(_name, _field)				\
+static ssize_t _name##_show(struct device *dev,					\
+			    struct device_attribute *attr, char *buf)		\
+{										\
+	struct rtl9617c_pon *pon = dev_get_drvdata(dev);			\
+										\
+	return sysfs_emit(buf, "%s\n", pon->_field);				\
+}										\
+static DEVICE_ATTR_RO(_name)
+
+RTL_PON_FACTORY_STRING_ATTR(factory_vendor_id, factory_vendor_id);
+RTL_PON_FACTORY_STRING_ATTR(factory_oam_model, factory_oam_model);
+RTL_PON_FACTORY_STRING_ATTR(factory_equipment_id, factory_equipment_id);
+RTL_PON_FACTORY_STRING_ATTR(factory_hardware_version, factory_hardware_version);
+RTL_PON_FACTORY_STRING_ATTR(factory_software_version, factory_software_version);
+RTL_PON_FACTORY_STRING_ATTR(factory_omcc_version, factory_omcc_version);
+
 static const struct bin_attribute *const rtl9617c_pon_bin_attrs[] = {
 	&bin_attr_ploam,
 	&bin_attr_ploam_default,
@@ -184,6 +202,12 @@ static struct attribute *rtl9617c_pon_attrs[] = {
 	&dev_attr_data_path.attr,
 	&dev_attr_active_serial_number.attr,
 	&dev_attr_factory_serial_number.attr,
+	&dev_attr_factory_vendor_id.attr,
+	&dev_attr_factory_oam_model.attr,
+	&dev_attr_factory_equipment_id.attr,
+	&dev_attr_factory_hardware_version.attr,
+	&dev_attr_factory_software_version.attr,
+	&dev_attr_factory_omcc_version.attr,
 	&dev_attr_omci_msk.attr,
 	&dev_attr_state.attr,
 	&dev_attr_led_state.attr,
@@ -211,27 +235,39 @@ static const struct attribute_group rtl9617c_pon_group = {
 };
 __ATTRIBUTE_GROUPS(rtl9617c_pon);
 
-static int rtl_pon_factory_serial(struct rtl9617c_pon *pon)
+static int rtl_pon_factory_string(struct rtl9617c_pon *pon, const char *cell_name,
+				  char *output, size_t capacity)
 {
 	struct nvmem_cell *cell;
 	size_t length, index;
 	u8 *buffer;
 
-	cell = nvmem_cell_get(pon->dev, "pon-serial");
+	output[0] = '\0';
+	cell = nvmem_cell_get(pon->dev, cell_name);
 	if (IS_ERR(cell))
 		return PTR_ERR(cell);
 	buffer = nvmem_cell_read(cell, &length);
 	nvmem_cell_put(cell);
 	if (IS_ERR(buffer))
 		return PTR_ERR(buffer);
-	for (index = 0; index < length && index < sizeof(pon->factory_serial_number) - 1; index++) {
+	for (index = 0; index < length && index < capacity - 1; index++) {
 		if (buffer[index] < 0x20 || buffer[index] > 0x7e)
 			break;
-		pon->factory_serial_number[index] = buffer[index];
+		output[index] = buffer[index];
 	}
-	pon->factory_serial_number[index] = '\0';
+	output[index] = '\0';
 	kfree(buffer);
 	return 0;
+}
+
+static void rtl_pon_factory_optional_string(struct rtl9617c_pon *pon,
+					    const char *cell_name,
+					    char *output, size_t capacity)
+{
+	int ret = rtl_pon_factory_string(pon, cell_name, output, capacity);
+
+	if (ret && ret != -ENOENT && ret != -EINVAL && ret != -EOPNOTSUPP)
+		dev_dbg(pon->dev, "factory %s unavailable: %d\n", cell_name, ret);
 }
 
 static int rtl_pon_base_mac(struct rtl9617c_pon *pon)
@@ -324,16 +360,52 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ether_addr_copy(pon->factory_mac, pon->onu_mac);
-	ret = rtl_pon_factory_serial(pon);
+	ret = rtl_pon_factory_string(pon, "pon-serial", pon->factory_serial_number,
+				     sizeof(pon->factory_serial_number));
+	if (ret == -EPROBE_DEFER)
+		return ret;
 	if (ret)
 		dev_warn(dev, "factory serial unavailable: %d\n", ret);
+	rtl_pon_factory_optional_string(pon, "pon-vendor-id", pon->factory_vendor_id,
+					sizeof(pon->factory_vendor_id));
+	rtl_pon_factory_optional_string(pon, "oam-model", pon->factory_oam_model,
+					sizeof(pon->factory_oam_model));
+	rtl_pon_factory_optional_string(pon, "equipment-id", pon->factory_equipment_id,
+					sizeof(pon->factory_equipment_id));
+	rtl_pon_factory_optional_string(pon, "hardware-version", pon->factory_hardware_version,
+					sizeof(pon->factory_hardware_version));
+	rtl_pon_factory_optional_string(pon, "software-version", pon->factory_software_version,
+					sizeof(pon->factory_software_version));
+	rtl_pon_factory_optional_string(pon, "omcc-version", pon->factory_omcc_version,
+					sizeof(pon->factory_omcc_version));
 	pon->mode = RTL_PON_EPON_D10G;
 	mutex_init(&pon->lock);
 	mutex_init(&pon->control_lock);
 	rtl_pon_serdes_init_work(pon);
-	pon->control = devm_platform_ioremap_resource(pdev, 1);
-	if (IS_ERR(pon->control))
-		return PTR_ERR(pon->control);
+	{
+		struct resource *ctrl_res;
+
+		ctrl_res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		if (!ctrl_res)
+			return -EINVAL;
+		if (((ctrl_res->start >> 32) == 0 || (ctrl_res->start >> 32) == 4) &&
+		    (ctrl_res->start & 0xffffffffULL) >= 0xf4320000ULL &&
+		    (ctrl_res->start & 0xffffffffULL) < 0xf4321000ULL) {
+			struct regmap *glb;
+
+			glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+			if (!IS_ERR(glb)) {
+				pon->glb = glb;
+				pon->control_off = (u32)((ctrl_res->start & 0xffffffffULL) -
+							 0xf4320000ULL);
+			}
+		}
+		if (!pon->glb) {
+			pon->control = devm_platform_ioremap_resource(pdev, 1);
+			if (IS_ERR(pon->control))
+				return PTR_ERR(pon->control);
+		}
+	}
 	pon->mac = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(pon->mac))
 		return PTR_ERR(pon->mac);
@@ -379,7 +451,8 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 			return ret;
 	}
 	platform_set_drvdata(pdev, pon);
-	dev_info(dev, "native PON MAC binding: global control=%08x\n", readl(pon->control));
+	dev_info(dev, "native PON MAC binding: global control=%08x\n",
+		 rtl_pon_ctrl_read(pon));
 	ret = rtl_pon_oam_init(pon);
 	if (ret)
 		goto err_mpcp;

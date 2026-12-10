@@ -81,10 +81,10 @@ int rtl_pon_xgpon_prepare_locked(struct rtl9617c_pon *pon)
 	pon->xgpon_auto_recover_retries = 0;
 	memset(pon->xgpon_restore_tcont, 0, sizeof(pon->xgpon_restore_tcont));
 	/* Full initialization uses aal_xgpon_init timing, not the warm-reset path. */
-	writel(0x00e, pon->control);
+	rtl_pon_ctrl_update(pon, 0x3ff, 0x00e);
 	writel(0x300, pon->gpon_control);
 	msleep(100);
-	writel(0x30e, pon->control);
+	rtl_pon_ctrl_update(pon, 0x3ff, 0x30e);
 	writel(0x307, pon->gpon_control);
 	msleep(100);
 	writel(symmetric ? 0x305 : 0x205, pon->gpon_control);

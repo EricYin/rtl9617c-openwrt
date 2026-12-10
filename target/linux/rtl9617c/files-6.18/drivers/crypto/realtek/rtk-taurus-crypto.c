@@ -135,8 +135,6 @@ module_param(prio, int, 0444);
 MODULE_PARM_DESC(prio, "Crypto algorithm registration priority (default 350 > ARMv8-CE 300)");
 
 static bool use_irq = true;
-module_param(use_irq, bool, 0644);
-MODULE_PARM_DESC(use_irq, "Use SPI interrupt completion instead of polling (default true)");
 
 static bool zero_copy = false;
 module_param(zero_copy, bool, 0644);
@@ -348,10 +346,12 @@ static irqreturn_t rtk_crypto_isr(int irq, void *data)
 	struct rtk_crypto_dev *rdev = data;
 	u32 stat, err;
 
-	writel(RTK_IRQ_MASK_BIT0, rdev->base + RTK_REG_IRQ_CTRL);
 	stat = readl(rdev->base + RTK_REG_CTRL_STAT);
 	err = readl(rdev->base + RTK_REG_ERR_STAT);
+	if (!(stat & RTK_STAT_DONE) && !err)
+		return IRQ_NONE;
 
+	writel(RTK_IRQ_MASK_BIT0, rdev->base + RTK_REG_IRQ_CTRL);
 	if (stat & RTK_STAT_DONE)
 		writel(RTK_STAT_DONE, rdev->base + RTK_REG_CTRL_STAT);
 	if (err) {
@@ -367,6 +367,54 @@ static irqreturn_t rtk_crypto_isr(int irq, void *data)
 	complete(&rdev->done);
 	return IRQ_HANDLED;
 }
+
+static int rtk_crypto_set_use_irq_locked(struct rtk_crypto_dev *rdev,
+					 bool enable)
+{
+	if (rdev->pe_owned)
+		return -EBUSY;
+
+	WRITE_ONCE(use_irq, enable);
+	if (!enable && rdev->irq > 0) {
+		writel(RTK_IRQ_MASK_ALL, rdev->base + RTK_REG_IRQ_CTRL);
+		synchronize_irq(rdev->irq);
+	}
+	rtk_hw_init(rdev);
+	return 0;
+}
+
+static int rtk_use_irq_set(const char *val, const struct kernel_param *kp)
+{
+	struct rtk_crypto_dev *rdev;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(val, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&rtk_crypto_global_lock);
+	rdev = rtk_crypto_gdev;
+	if (!rdev) {
+		WRITE_ONCE(use_irq, enable);
+		mutex_unlock(&rtk_crypto_global_lock);
+		return 0;
+	}
+
+	flush_work(&rdev->work);
+	mutex_lock(&rdev->hw_lock);
+	ret = rtk_crypto_set_use_irq_locked(rdev, enable);
+	mutex_unlock(&rdev->hw_lock);
+	mutex_unlock(&rtk_crypto_global_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops rtk_use_irq_ops = {
+	.set = rtk_use_irq_set,
+	.get = param_get_bool,
+};
+module_param_cb(use_irq, &rtk_use_irq_ops, &use_irq, 0644);
+MODULE_PARM_DESC(use_irq, "Use SPI interrupt completion instead of polling (default true)");
 
 static int rtk_wait_done(struct rtk_crypto_dev *rdev)
 {
@@ -883,6 +931,22 @@ static int rtk_process_skcipher(struct rtk_crypto_dev *rdev,
 	return err;
 }
 
+static void rtk_zero_sg_region(struct scatterlist *sg, unsigned int offset,
+			       unsigned int len)
+{
+	static const u8 zero_buf[256];
+	unsigned int pos = 0;
+
+	while (pos < len) {
+		unsigned int chunk = min_t(unsigned int, len - pos,
+					   sizeof(zero_buf));
+
+		scatterwalk_map_and_copy((void *)zero_buf, sg, offset + pos,
+					 chunk, 1);
+		pos += chunk;
+	}
+}
+
 static int rtk_process_aead_sg(struct rtk_crypto_dev *rdev,
 			       struct aead_request *req,
 			       struct rtk_aead_ctx *ctx, bool enc,
@@ -945,14 +1009,18 @@ unmap:
 		     inplace ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
 
 	if (!err) {
-		if (!enc && crypto_memneq(rdev->icv, expected_tag, authsize))
+		if (!enc && crypto_memneq(rdev->icv, expected_tag, authsize)) {
+			rtk_zero_sg_region(req->dst, req->assoclen, pt_len);
 			err = -EBADMSG;
-		else if (enc)
+		} else if (enc) {
 			scatterwalk_map_and_copy(rdev->icv, req->dst,
 						 req->assoclen + pt_len,
 						 authsize, 1);
+		}
 		if (!err)
 			atomic64_inc(&rdev->ops_sg);
+	} else if (!enc && err != -EAGAIN) {
+		rtk_zero_sg_region(req->dst, req->assoclen, pt_len);
 	}
 	return err;
 }
@@ -997,6 +1065,7 @@ static int rtk_process_aead(struct rtk_crypto_dev *rdev,
 		if (!err) {
 			if (!rctx->enc &&
 			    crypto_memneq(rdev->icv, expected_tag, authsize)) {
+				memzero_explicit(rdev->dst, pt_len);
 				err = -EBADMSG;
 			} else {
 				scatterwalk_map_and_copy(rdev->dst, req->dst,
@@ -1257,7 +1326,8 @@ static int rtk_cbc_init_tfm(struct crypto_skcipher *tfm)
 	struct rtk_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 	struct crypto_skcipher *fb;
 
-	fb = crypto_alloc_skcipher("cbc(aes)", 0, CRYPTO_ALG_NEED_FALLBACK);
+	fb = crypto_alloc_skcipher("cbc(aes)", 0,
+				   CRYPTO_ALG_NEED_FALLBACK | CRYPTO_ALG_ASYNC);
 	if (IS_ERR(fb))
 		return PTR_ERR(fb);
 
@@ -1414,7 +1484,8 @@ static int rtk_aead_init_tfm(struct crypto_aead *tfm)
 						 "gcm(aes)";
 	struct crypto_aead *fb;
 
-	fb = crypto_alloc_aead(fb_name, 0, CRYPTO_ALG_NEED_FALLBACK);
+	fb = crypto_alloc_aead(fb_name, 0,
+			       CRYPTO_ALG_NEED_FALLBACK | CRYPTO_ALG_ASYNC);
 	if (IS_ERR(fb))
 		return PTR_ERR(fb);
 
@@ -1710,11 +1781,13 @@ static int rtk_crypto_run_bench_locked(struct rtk_crypto_dev *rdev)
 	u8 *src = NULL, *dst = NULL, *ref = NULL, *aux = NULL;
 	u8 ref_tag[AES_BLOCK_SIZE];
 	dma_addr_t src_dma = 0, dst_dma = 0;
+	bool src_mapped = false, dst_mapped = false;
 	unsigned int i;
 	bool tls13_ok = false;
 	int err = 0;
 
-	ce_tfm = crypto_alloc_aead("gcm(aes)", 0, CRYPTO_ALG_NEED_FALLBACK);
+	ce_tfm = crypto_alloc_aead("gcm(aes)", 0,
+				   CRYPTO_ALG_NEED_FALLBACK | CRYPTO_ALG_ASYNC);
 	if (IS_ERR(ce_tfm))
 		return PTR_ERR(ce_tfm);
 	err = crypto_aead_setkey(ce_tfm, key, sizeof(key));
@@ -1740,16 +1813,22 @@ static int rtk_crypto_run_bench_locked(struct rtk_crypto_dev *rdev)
 		src[i] = (u8)((i * 37U + 0x5aU) & 0xffU);
 
 	src_dma = dma_map_single(rdev->dev, src, SZ_64K, DMA_TO_DEVICE);
-	if (dma_mapping_error(rdev->dev, src_dma) ||
-	    (u64)src_dma + SZ_64K > 0x100000000ULL) {
-		src_dma = 0;
+	if (dma_mapping_error(rdev->dev, src_dma)) {
+		err = -ENOMEM;
+		goto out;
+	}
+	src_mapped = true;
+	if ((u64)src_dma + SZ_64K > 0x100000000ULL) {
 		err = -ENOMEM;
 		goto out;
 	}
 	dst_dma = dma_map_single(rdev->dev, dst, SZ_64K, DMA_FROM_DEVICE);
-	if (dma_mapping_error(rdev->dev, dst_dma) ||
-	    (u64)dst_dma + SZ_64K > 0x100000000ULL) {
-		dst_dma = 0;
+	if (dma_mapping_error(rdev->dev, dst_dma)) {
+		err = -ENOMEM;
+		goto out;
+	}
+	dst_mapped = true;
+	if ((u64)dst_dma + SZ_64K > 0x100000000ULL) {
 		err = -ENOMEM;
 		goto out;
 	}
@@ -1812,10 +1891,14 @@ static int rtk_crypto_run_bench_locked(struct rtk_crypto_dev *rdev)
 
 out:
 	WRITE_ONCE(use_irq, saved_use_irq);
+	if (!saved_use_irq && rdev->irq > 0) {
+		writel(RTK_IRQ_MASK_ALL, rdev->base + RTK_REG_IRQ_CTRL);
+		synchronize_irq(rdev->irq);
+	}
 	rtk_hw_init(rdev);
-	if (dst_dma)
+	if (dst_mapped)
 		dma_unmap_single(rdev->dev, dst_dma, SZ_64K, DMA_FROM_DEVICE);
-	if (src_dma)
+	if (src_mapped)
 		dma_unmap_single(rdev->dev, src_dma, SZ_64K, DMA_TO_DEVICE);
 	kfree(aux);
 	kfree(ref);
@@ -1963,18 +2046,7 @@ static ssize_t rtk_crypto_dbg_write(struct file *file, const char __user *ubuf,
 			return -EINVAL;
 		flush_work(&rdev->work);
 		mutex_lock(&rdev->hw_lock);
-		if (rdev->pe_owned) {
-			ret = -EBUSY;
-		} else {
-			WRITE_ONCE(use_irq, !!val);
-			if (!val && rdev->irq > 0) {
-				writel(RTK_IRQ_MASK_ALL,
-				       rdev->base + RTK_REG_IRQ_CTRL);
-				synchronize_irq(rdev->irq);
-			}
-			rtk_hw_init(rdev);
-			ret = 0;
-		}
+		ret = rtk_crypto_set_use_irq_locked(rdev, !!val);
 		mutex_unlock(&rdev->hw_lock);
 	} else if (!strcmp(cmd, "zero_copy")) {
 		arg = strsep(&cur, " \t\r\n");
@@ -2159,7 +2231,7 @@ static int rtk_crypto_probe(struct platform_device *pdev)
 				       dev_name(dev), rdev);
 		if (ret)
 			return ret;
-		if (use_irq)
+		if (READ_ONCE(use_irq))
 			writel(RTK_IRQ_UNMASK_ALL,
 			       rdev->base + RTK_REG_IRQ_CTRL);
 	}
@@ -2168,13 +2240,19 @@ static int rtk_crypto_probe(struct platform_device *pdev)
 	mutex_lock(&rdev->hw_lock);
 	ret = rtk_crypto_run_kat_locked(rdev, 1);
 	mutex_unlock(&rdev->hw_lock);
-	if (ret)
-		dev_warn(dev, "initial crypto KAT failed (%d)\n", ret);
+	if (ret) {
+		dev_err(dev,
+			"initial crypto KAT failed (%d), aborting registration\n",
+			ret);
+		goto err_irq;
+	}
 
 	rdev->wq = alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM,
 					   dev_name(dev));
-	if (!rdev->wq)
-		return -ENOMEM;
+	if (!rdev->wq) {
+		ret = -ENOMEM;
+		goto err_irq;
+	}
 
 	rtk_init_algs(rdev);
 
@@ -2193,7 +2271,12 @@ static int rtk_crypto_probe(struct platform_device *pdev)
 	WRITE_ONCE(rdev->ready, true);
 
 	mutex_lock(&rtk_crypto_global_lock);
+	mutex_lock(&rdev->hw_lock);
 	rtk_crypto_gdev = rdev;
+	if (rdev->irq > 0)
+		writel(READ_ONCE(use_irq) ? RTK_IRQ_UNMASK_ALL : RTK_IRQ_MASK_ALL,
+		       rdev->base + RTK_REG_IRQ_CTRL);
+	mutex_unlock(&rdev->hw_lock);
 	mutex_unlock(&rtk_crypto_global_lock);
 
 	rdev->debugfs = debugfs_create_file("rtk_taurus_crypto", 0600, NULL,
@@ -2214,10 +2297,11 @@ err_gcm:
 err_sk:
 	crypto_unregister_skcipher(&rdev->skcipher.alg);
 err_wq:
+	destroy_workqueue(rdev->wq);
+err_irq:
 	writel(RTK_IRQ_MASK_ALL, rdev->base + RTK_REG_IRQ_CTRL);
 	if (rdev->irq > 0)
 		devm_free_irq(dev, rdev->irq, rdev);
-	destroy_workqueue(rdev->wq);
 	return ret;
 }
 
@@ -2240,12 +2324,23 @@ static void rtk_crypto_remove(struct platform_device *pdev)
 	flush_work(&rdev->work);
 	destroy_workqueue(rdev->wq);
 
-	writel(RTK_IRQ_MASK_ALL, rdev->base + RTK_REG_IRQ_CTRL);
+	mutex_lock(&rdev->hw_lock);
+	if (!rdev->pe_owned)
+		writel(RTK_IRQ_MASK_ALL, rdev->base + RTK_REG_IRQ_CTRL);
+	mutex_unlock(&rdev->hw_lock);
+
 	if (rdev->irq > 0)
 		devm_free_irq(rdev->dev, rdev->irq, rdev);
 
-	for (i = 0; i < 8; i++)
-		writel(0, rdev->base + RTK_REG_KEY_SLOT(0) + i * 4);
+	mutex_lock(&rdev->hw_lock);
+	if (!rdev->pe_owned) {
+		for (i = 0; i < 8; i++)
+			writel(0, rdev->base + RTK_REG_KEY_SLOT(0) + i * 4);
+	} else {
+		dev_warn(rdev->dev,
+			 "removing crypto driver while PE owns engine; skipping HW reset/wipe\n");
+	}
+	mutex_unlock(&rdev->hw_lock);
 
 	memzero_explicit(rdev->active_key, sizeof(rdev->active_key));
 	memzero_explicit(rdev->dma_cpu, RTK_DMA_BUF_SZ);

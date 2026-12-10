@@ -92,6 +92,11 @@
 		phone {
 			label = "LED_FXS";
 			gpios = <&gpio_bank0 12 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "fxs0";
+		};
+		lan1 {
+			label = "LED_EPHY0";
+			gpios = <&gpio_bank0 4 GPIO_ACTIVE_LOW>;
 		};
 		lan2 {
 			label = "LED_EPHY1";
@@ -105,11 +110,17 @@
 			label = "LED_EPHY3";
 			gpios = <&gpio_bank0 0 GPIO_ACTIVE_LOW>;
 		};
-		usb {
+		usb0 {
 			label = "LED_USB0";
 			gpios = <&gpio_bank0 7 GPIO_ACTIVE_HIGH>;
 			linux,default-trigger = "usbport";
 			trigger-sources = <&usb_port1>;
+		};
+		usb1 {
+			label = "LED_USB1";
+			gpios = <&gpio_bank0 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb_port2>;
 		};
 		wps {
 			label = "LED_WPS_G";
@@ -124,21 +135,25 @@
 			label = "reset";
 			linux,code = <KEY_RESTART>;
 			gpios = <&gpio_bank0 8 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
-		wps {
-			label = "wps";
-			linux,code = <KEY_WPS_BUTTON>;
+		led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
 			gpios = <&gpio_bank3 7 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
 		wifi {
 			label = "wifi";
-			linux,code = <KEY_WLAN>;
+			linux,code = <KEY_RFKILL>;
 			gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
 	};
+};
+
+&fxs {
+	status = "okay";
 };
 
 &gpio0 {
@@ -153,6 +168,8 @@
 	bosa0: optical-front-end@51 {
 		compatible = "realtek,rtl9617c-bosa";
 		reg = <0x51>;
+		nvmem-cells = <&bosa_calibration>;
+		nvmem-cell-names = "calibration";
 	};
 };
 
@@ -227,11 +244,52 @@
 &pcie0 {
 	reset-gpios = <&gpio_bank3 5 GPIO_ACTIVE_LOW>;
 	irq-affinity = <1>;
+	serdes-cfg-verB = "revB v1.5 (2023.12.13)";
+	serdes-cfg-dataB = /* S0_0 & S0_1 gen1 for revB */
+		<0x04 0xa855>,
+		<0x08 0x60c6>,
+		<0x18 0x001f>,
+		<0x20 0x3591>,
+		<0x28 0xf670>,
+		<0x2c 0xa90d>,
+		<0x34 0xf71a>,
+		<0x38 0x1000>,
+		<0x74 0xda1f>,
+		<0x78 0xe0e2>,
+		<0x80 0xd477>,
+		<0x88 0x0023>,
+		<0x8c 0x0b66>,
+		<0x90 0x4f30>,
+		<0xa0 0xf802>,
+		<0xc0 0x0055>,
+		<0xc8 0xf0f3>,
+		<0x24 0x520c>,
+		/* S0_0 & S0_1 gen2 for revB */
+		<0x104 0xa84a>,
+		<0x108 0x60c6>,
+		<0x118 0x001f>,
+		<0x120 0x3591>,
+		<0x128 0xf670>,
+		<0x12c 0xa90d>,
+		<0x134 0xf71a>,
+		<0x138 0x1000>,
+		<0x174 0xda1f>,
+		<0x178 0xe0e2>,
+		<0x180 0xd479>,
+		<0x184 0x55aa>,
+		<0x188 0x0023>,
+		<0x18c 0x0b66>,
+		<0x190 0x4f0c>,
+		<0x1a0 0xf802>,
+		<0x1bc 0x3900>,
+		<0x1c0 0x004a>,
+		<0x1c8 0xf0f3>,
+		<0x124 0x520c>;
 	status = "okay";
 };
 
 &pcie0_port {
-	wifi@0,0 {
+	wifi5g: wifi@0,0 {
 		compatible = "pci10ec,c852";
 		reg = <0x0000 0 0 0 0>;
 		realtek,ap-firmware;
@@ -240,23 +298,88 @@
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_5g>;
 		nvmem-cell-names = "wifi-calibration";
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_5G";
+				active-low;
+			};
+		};
 	};
 };
 
 &pcie1 {
 	reset-gpios = <&gpio_bank3 6 GPIO_ACTIVE_LOW>;
 	irq-affinity = <2>;
+	serdes-cfg-verB = "revB v1.5 (2023.12.13)";
+	serdes-cfg-dataB = /* S1_0 & S1_1 gen1 for revB */
+		<0x04 0xa855>,
+		<0x08 0x60c6>,
+		<0x18 0x001f>,
+		<0x20 0x3591>,
+		<0x28 0xf670>,
+		<0x2c 0xa90d>,
+		<0x34 0xf71a>,
+		<0x38 0x1000>,
+		<0x74 0xda1f>,
+		<0x78 0xe0e2>,
+		<0x80 0xd477>,
+		<0x88 0x0023>,
+		<0x8c 0x0b66>,
+		<0x90 0x4f30>,
+		<0xa0 0xf802>,
+		<0xc0 0x0055>,
+		<0xc8 0xf0f3>,
+		<0x24 0x500c>,
+		<0x24 0x520c>,
+		/* S1_0 & S1_1 gen2 for revB */
+		<0x104 0xa84a>,
+		<0x108 0x60c6>,
+		<0x118 0x001f>,
+		<0x120 0x3591>,
+		<0x128 0xf670>,
+		<0x12c 0xa90d>,
+		<0x134 0xf71a>,
+		<0x138 0x1000>,
+		<0x174 0xda1f>,
+		<0x178 0xe0e2>,
+		<0x180 0xd479>,
+		<0x184 0x55aa>,
+		<0x188 0x0023>,
+		<0x18c 0x0b66>,
+		<0x190 0x4f0c>,
+		<0x1a0 0xf802>,
+		<0x1bc 0x3900>,
+		<0x1c0 0x004a>,
+		<0x1c8 0xf0f3>,
+		<0x124 0x500c>,
+		<0x124 0x520c>;
 	status = "okay";
 };
 
 &pcie1_port {
-	wifi@0,0 {
+	wifi2g: wifi@0,0 {
 		compatible = "pci10ec,0192";
 		reg = <0x0000 0 0 0 0>;
 		realtek,preserve-xtal-trim;
 		realtek,rfe-type = <50>;
 		nvmem-cells = <&wifi_cal_2g>;
 		nvmem-cell-names = "wifi-calibration";
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_2G";
+				active-low;
+			};
+		};
 	};
 };
 
@@ -306,7 +429,7 @@
 				read-only;
 			};
 
-			partition@340000 {
+			ubi_partition: partition@340000 {
 				label = "ubi_device";
 				reg = <0x340000 0xf5c0000>;
 				compatible = "linux,ubi";
@@ -317,7 +440,7 @@
 					};
 
 					/* U-Boot's static factory volume holds per-device data. */
-					ubi-volume-factory {
+					ubi_factory: ubi-volume-factory {
 						volname = "factory";
 
 						nvmem-layout {
@@ -331,6 +454,10 @@
 								#nvmem-cell-cells = <1>;
 							};
 
+							mac_count: mac-count@1006 {
+								reg = <0x1006 0x4>;
+							};
+
 							epon_mac: mac-address@1010 {
 								compatible = "mac-base";
 								reg = <0x1010 0x6>;
@@ -340,11 +467,17 @@
 							pon_sn: pon-serial@1020 {
 								reg = <0x1020 0x10>;
 							};
+							device_sn: device-serial@1030 {
+								reg = <0x1030 0x20>;
+							};
 							wifi_cal_5g: wifi-calibration@2000 {
 								reg = <0x2000 0x1000>;
 							};
 							wifi_cal_2g: wifi-calibration@3000 {
 								reg = <0x3000 0x1000>;
+							};
+							bosa_calibration: bosa-calibration@4000 {
+								reg = <0x4000 0x400>;
 							};
 						};
 					};
@@ -371,10 +504,6 @@
 	status = "okay";
 };
 
-&vsfc {
-	status = "disabled";
-};
-
 &watchdog {
 	reset-on-timeout;
 	delay-reset = <134>;
@@ -393,10 +522,16 @@
 &usb3 {
 	#address-cells = <1>;
 	#size-cells = <0>;
+	snps,parkmode-disable-ss-quirk;
 	status = "okay";
 
 	usb_port1: port@1 {
 		reg = <1>;
+		#trigger-source-cells = <0>;
+	};
+
+	usb_port2: port@2 {
+		reg = <2>;
 		#trigger-source-cells = <0>;
 	};
 };

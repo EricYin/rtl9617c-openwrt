@@ -791,14 +791,26 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 
 /*
  * Advertise TX offloads from the module parameters in ni_dma.c (tx_csum,
- * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=1 (default), multi-descriptor
- * DMA LSO handles true scatter-gather super-packets up to 65500 B across 4
- * per-CPU DMA VPs; when tx_sg=0, super-packets are capped at RTL_NI_TX_GSO_MAX
- * (2032 B) for the single-descriptor linear bounce path.
+ * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=0 (default), 4 per-CPU DMA VPs
+ * {8,1,2,3} use the single-descriptor linear bounce path (up to 2032 B) safely
+ * alongside WFO VP 9/10; when tx_sg=1, multi-descriptor SG (up to 65500 B) is
+ * serialized onto ring 0 (VP 8) with the Taurus mod-8 split workaround.
  */
+static unsigned int rtl_ni_tx_queue_count(void)
+{
+	/*
+	 * Taurus DMA_LSO multi-descriptor TX cannot safely run concurrently
+	 * across multiple VPs (OEM ca-ne.ko smp_dispatch_ni_tx_multi_desc).
+	 * Serialize multi-descriptor SG onto ring 0 (VP 8) when tx_sg=1, and
+	 * use all 4 per-CPU VPs {8,1,2,3} for single-descriptor TX (tx_sg=0).
+	 */
+	return (READ_ONCE(rtl_ni_tx_multivp) && !READ_ONCE(rtl_ni_tx_sg)) ?
+	       RTL_NI_TX_RINGS : 1;
+}
+
 static void rtl_ni_port_offload(struct net_device *dev)
 {
-	unsigned int txqs = READ_ONCE(rtl_ni_tx_multivp) ? RTL_NI_TX_RINGS : 1;
+	unsigned int txqs = rtl_ni_tx_queue_count();
 
 	dev->hw_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 	dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
@@ -812,7 +824,7 @@ void rtl_ni_ports_update_features(void)
 {
 	netdev_features_t wanted = rtl9617c_ni_tx_offload_features();
 	unsigned int gso_max = rtl_ni_tx_gso_max();
-	unsigned int txqs = READ_ONCE(rtl_ni_tx_multivp) ? RTL_NI_TX_RINGS : 1;
+	unsigned int txqs = rtl_ni_tx_queue_count();
 	struct rtl9617c_ni *ni = NULL;
 	struct net_device *dev;
 

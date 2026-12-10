@@ -70,7 +70,9 @@ define Device/youhua_pt1570_h10_cu_2p5g
   DEVICE_DTS := rtl9617c-pt1570-h10-cu
   DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) \
 	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
-	kmod-rtl9617c-wfo
+	kmod-rtl9617c-wfo \
+	audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools \
+	luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn
 endef
 TARGET_DEVICES += youhua_pt1570_h10_cu_2p5g
 

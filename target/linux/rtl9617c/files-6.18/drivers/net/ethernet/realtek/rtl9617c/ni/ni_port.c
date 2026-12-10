@@ -141,30 +141,78 @@ static int rtl_ni_port_serdes_apply(struct rtl9617c_ni_port *port,
 	}
 
 	ret = phy_set_mode_ext(port->serdes, PHY_MODE_ETHERNET, interface);
-	if (ret)
+	if (ret) {
 		dev_warn(ni->dev, "%s serdes %s setup failed: %d\n",
 			 port->dev->name, phy_modes(interface), ret);
+		port->serdes_speed = SPEED_UNKNOWN;
+	} else {
+		port->serdes_speed =
+			interface == PHY_INTERFACE_MODE_2500BASEX ?
+			SPEED_2500 : SPEED_1000;
+	}
 	return ret;
 }
 
 static int rtl_ni_port_set_interface(struct rtl9617c_ni_port *port,
 				     phy_interface_t interface)
 {
+	struct rtl9617c_ni *ni = port->ni;
 	int ret;
 
 	if (!port->serdes || port->interface == interface)
 		return 0;
 
+	mutex_lock(&ni->lock);
 	ret = rtl_ni_port_serdes_apply(port, interface);
-	if (ret)
-		return ret;
-	port->interface = interface;
-
-	if (port->id == RTL_NI_PORT_P6) {
-		rtl_ni_p6_mac_config(port->ni);
-		rtl_ni_p6_iface_select(port->ni);
+	if (!ret) {
+		port->interface = interface;
+		if (port->id == RTL_NI_PORT_P6) {
+			rtl_ni_p6_mac_config(ni);
+			rtl_ni_p6_iface_select(ni);
+		}
 	}
-	return 0;
+	mutex_unlock(&ni->lock);
+	return ret;
+}
+
+static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
+{
+	struct rtl9617c_ni *ni = port->ni;
+	int ret;
+
+	if (!port->serdes)
+		return;
+
+	if (port->id != RTL_NI_PORT_P6) {
+		ret = phy_set_speed(port->serdes, speed);
+		if (!ret)
+			port->serdes_speed = speed;
+		return;
+	}
+
+	mutex_lock(&ni->lock);
+	if (port->serdes_speed == speed) {
+		mutex_unlock(&ni->lock);
+		return;
+	}
+
+	writel(readl(ni->reset) | GLB_RESET_QXGMII, ni->reset);
+	udelay(1);
+	writel(readl(ni->reset) & ~GLB_RESET_QXGMII, ni->reset);
+
+	ret = phy_set_speed(port->serdes, speed);
+	if (ret) {
+		dev_warn(ni->dev, "%s serdes speed %d setup failed: %d\n",
+			 port->dev->name, speed, ret);
+		port->serdes_speed = SPEED_UNKNOWN;
+		mutex_unlock(&ni->lock);
+		return;
+	}
+
+	port->serdes_speed = speed;
+	rtl_ni_p6_mac_config(ni);
+	rtl_ni_p6_iface_select(ni);
+	mutex_unlock(&ni->lock);
 }
 
 int rtl_ni_serdes_bringup(struct rtl9617c_ni *ni)
@@ -291,17 +339,20 @@ static void rtl_ni_mac_link_up(struct phylink_config *config,
 	struct rtl9617c_ni *ni = port->ni;
 
 	if (rtl_ni_is_ge(port->id)) {
+		/*
+		 * GE ports wired to an SGMII/HiSGMII SerDes PCS (e.g. Port 4)
+		 * must stay in GMII (0) at 10/100 Mbps; only internal GPHY
+		 * ports switch to MII (1) below 1000 Mbps.
+		 */
 		rtl_ni_rmw(ni, RTL_NI_PORT_STATIC(port->id), PORT_STATIC_SPEED,
-			   speed >= SPEED_1000 ? 0 : 1);
+			   (port->serdes || speed >= SPEED_1000) ? 0 : 1);
 		rtl_ni_rmw(ni, RTL_NI_PORT_GLB(port->id),
 			   PORT_GLB_10M | PORT_GLB_HALF,
 			   (speed == SPEED_10 ? PORT_GLB_10M : 0) |
 			   (duplex == DUPLEX_HALF ? PORT_GLB_HALF : 0));
 	}
 
-	if (port->serdes)
-		phy_set_speed(port->serdes, speed);
-
+	rtl_ni_port_set_speed(port, speed);
 	rtl_ni_port_set_pause(port, tx_pause, rx_pause);
 }
 
@@ -716,6 +767,7 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 
 		phy_power_off(port->serdes);
 		port->serdes_on = false;
+		port->serdes_speed = SPEED_UNKNOWN;
 		for (i = 0; i < RTL_NI_PORTS; i++) {
 			if (ni->ports[i] && ni->ports[i]->serdes_on) {
 				any_on = true;
@@ -739,14 +791,26 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 
 /*
  * Advertise TX offloads from the module parameters in ni_dma.c (tx_csum,
- * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=1 (default), multi-descriptor
- * DMA LSO handles true scatter-gather super-packets up to 65500 B across 4
- * per-CPU DMA VPs; when tx_sg=0, super-packets are capped at RTL_NI_TX_GSO_MAX
- * (2032 B) for the single-descriptor linear bounce path.
+ * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=0 (default), 4 per-CPU DMA VPs
+ * {8,1,2,3} use the single-descriptor linear bounce path (up to 2032 B) safely
+ * alongside WFO VP 9/10; when tx_sg=1, multi-descriptor SG (up to 65500 B) is
+ * serialized onto ring 0 (VP 8) with the Taurus mod-8 split workaround.
  */
+static unsigned int rtl_ni_tx_queue_count(void)
+{
+	/*
+	 * Taurus DMA_LSO multi-descriptor TX cannot safely run concurrently
+	 * across multiple VPs (OEM ca-ne.ko smp_dispatch_ni_tx_multi_desc).
+	 * Serialize multi-descriptor SG onto ring 0 (VP 8) when tx_sg=1, and
+	 * use all 4 per-CPU VPs {8,1,2,3} for single-descriptor TX (tx_sg=0).
+	 */
+	return (READ_ONCE(rtl_ni_tx_multivp) && !READ_ONCE(rtl_ni_tx_sg)) ?
+	       RTL_NI_TX_RINGS : 1;
+}
+
 static void rtl_ni_port_offload(struct net_device *dev)
 {
-	unsigned int txqs = READ_ONCE(rtl_ni_tx_multivp) ? RTL_NI_TX_RINGS : 1;
+	unsigned int txqs = rtl_ni_tx_queue_count();
 
 	dev->hw_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 	dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
@@ -760,7 +824,7 @@ void rtl_ni_ports_update_features(void)
 {
 	netdev_features_t wanted = rtl9617c_ni_tx_offload_features();
 	unsigned int gso_max = rtl_ni_tx_gso_max();
-	unsigned int txqs = READ_ONCE(rtl_ni_tx_multivp) ? RTL_NI_TX_RINGS : 1;
+	unsigned int txqs = rtl_ni_tx_queue_count();
 	struct rtl9617c_ni *ni = NULL;
 	struct net_device *dev;
 
@@ -841,6 +905,7 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 	port->np = of_node_get(np);
 	port->id = id;
 	port->interface = interface;
+	port->serdes_speed = SPEED_UNKNOWN;
 
 	if (!of_property_read_string(np, "label", &label))
 		strscpy(dev->name, label, sizeof(dev->name));
@@ -878,19 +943,36 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 	config = &port->phylink_config;
 	config->dev = &dev->dev;
 	config->type = PHYLINK_NETDEV;
-	config->mac_capabilities = MAC_SYM_PAUSE | MAC_ASYM_PAUSE | MAC_10 |
-				   MAC_100 | MAC_1000;
-	if (port->serdes || !rtl_ni_is_ge(id)) {
-		config->mac_capabilities |= MAC_2500FD;
-		__set_bit(PHY_INTERFACE_MODE_SGMII, config->supported_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_2500BASEX, config->supported_interfaces);
+	if (!rtl_ni_is_ge(id)) {
+		/* XGE6 and Port 6 SerDes only support full-duplex operation */
+		config->mac_capabilities = MAC_SYM_PAUSE | MAC_ASYM_PAUSE |
+					   MAC_10FD | MAC_100FD | MAC_1000FD |
+					   MAC_2500FD;
+		__set_bit(PHY_INTERFACE_MODE_SGMII,
+			  config->supported_interfaces);
+		__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+			  config->supported_interfaces);
 	} else {
-		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->supported_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_GMII, config->supported_interfaces);
-		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
-		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->lpi_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_GMII, config->lpi_interfaces);
-		config->lpi_timer_default = 250000;
+		config->mac_capabilities = MAC_SYM_PAUSE | MAC_ASYM_PAUSE |
+					   MAC_10 | MAC_100 | MAC_1000;
+		if (port->serdes) {
+			config->mac_capabilities |= MAC_2500FD;
+			__set_bit(PHY_INTERFACE_MODE_SGMII,
+				  config->supported_interfaces);
+			__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+				  config->supported_interfaces);
+		} else {
+			__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+				  config->supported_interfaces);
+			__set_bit(PHY_INTERFACE_MODE_GMII,
+				  config->supported_interfaces);
+			config->lpi_capabilities = MAC_100FD | MAC_1000FD;
+			__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+				  config->lpi_interfaces);
+			__set_bit(PHY_INTERFACE_MODE_GMII,
+				  config->lpi_interfaces);
+			config->lpi_timer_default = 250000;
+		}
 	}
 
 	port->phylink = phylink_create(config, of_fwnode_handle(np), interface,

@@ -28,8 +28,18 @@
 #define DMA_AXI_USER_PATTERN2		0x020
 #define DMA_AXI_USER_PATTERN3		0x024
 #define DMA_AXI_USER_PATTERN1_INIT	0x02008080
+#define DMA_LSO_TX_DES_WORD0		0x040
+#define DMA_LSO_TX_DES_WORD1		0x044
+#define DMA_LSO_PARA_WORD0		0x048
+#define DMA_LSO_PARA_WORD1		0x04c
+#define DMA_LSO_DEBUG0			0x050
+#define DMA_LSO_DEBUG0_FSM_MASK		GENMASK(7, 4)
+#define DMA_LSO_DEBUG0_FSM_STUCK	5U
+#define DMA_LSO_DEBUG1			0x054
+#define DMA_LSO_DEBUG2			0x058
 #define DMA_GLB_ACE_MIRROR		0x0c8
 #define DMA_GLB_ACE_MIRROR_INIT		2U
+#define DMA_VP_COUNT			12U
 #define DMA_VP(n)			(0x100 + (n) * 0xa0)
 #define DMA_VP_ENABLE			0x00
 #define DMA_VP_ENABLE_EN		BIT(0)
@@ -54,11 +64,15 @@
 #define DMA_AXI_CONFIG_MASK		GENMASK(14, 0)
 #define DMA_AXI_CONFIG_INIT		0x7aff
 #define DMA_AFT_CTRL			0xf00
+#define DMA_AFT_CTRL_RESET		BIT(31)
 #define DMA_AFT_CTRL_LIMIT_MASK		GENMASK(15, 4)
 #define DMA_AFT_CTRL_LIMIT		64
 #define DMA_AFT_CTRL_INIT		(FIELD_PREP(DMA_AFT_CTRL_LIMIT_MASK, \
 						    DMA_AFT_CTRL_LIMIT) | \
 					 BIT(0))
+#define DMA_AXI_REO_CHANNELS		5U
+#define DMA_AXI_REO_STRIDE		0x80U
+#define DMA_AXI_REO_ORIG_ID		15U
 
 #define DMA_DESC_CTRL			0x61000002
 #define DMA_DESC_CTRL_OAM		0x61000000
@@ -149,10 +163,17 @@ module_param_cb(tso_v6, &rtl_ni_offload_param_ops, &rtl_ni_tso_v6, 0644);
 MODULE_PARM_DESC(tso_v6,
 		 "Also allow IPv6/TCP segmentation offload (default 0)");
 
-bool rtl_ni_tx_sg = true;
+/*
+ * Multi-descriptor TX SG is disabled by default: on Taurus RTL9617C silicon,
+ * concurrent multi-descriptor ARM TX alongside WFO PE0 uplink (VP 9/10) can
+ * cross-contaminate frames across VPs and wedge DMA_LSO mid-descriptor.
+ * Single-descriptor TX across all 4 per-CPU VPs {8,1,2,3} runs lock-free at
+ * full line rate alongside WFO with zero cross-VP corruption or stalls.
+ */
+bool rtl_ni_tx_sg;
 module_param_cb(tx_sg, &rtl_ni_offload_param_ops, &rtl_ni_tx_sg, 0644);
 MODULE_PARM_DESC(tx_sg,
-		 "Zero-copy multi-descriptor TX scatter-gather + 64 KiB TSO (default 1)");
+		 "Zero-copy multi-descriptor TX scatter-gather + 64 KiB TSO (default 0)");
 
 bool rtl_ni_tx_multivp = true;
 module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644);
@@ -717,10 +738,97 @@ static void rtl_ni_dma_ring_drain(struct rtl_ni_dma *dma,
 	}
 	ring->zc_in_flight = 0;
 	ring->zc_skbs = 0;
+	ring->last_hw = 0;
+	ring->stuck_ticks = 0;
+	ring->stuck_long = false;
 	ring->idle_drain_armed = false;
 	ring->head = 0;
 	ring->tail = 0;
 	ring->stopped = false;
+}
+
+static void rtl_ni_dma_axi_reorder(struct rtl_ni_dma *dma)
+{
+	unsigned int i;
+
+	if (!dma->axi)
+		return;
+
+	/*
+	 * OEM aal_ni_init_tx_dma_lso() programs all five DMA_LSO AXI
+	 * read-reorder channels (NE_AXI_REO + 0x1000..0x1200) to orig_id 15
+	 * before enabling DMA_CTRL_RUN.
+	 */
+	for (i = 0; i < DMA_AXI_REO_CHANNELS; i++)
+		writel(DMA_AXI_REO_ORIG_ID, dma->axi + i * DMA_AXI_REO_STRIDE);
+	readl(dma->axi + (DMA_AXI_REO_CHANNELS - 1) * DMA_AXI_REO_STRIDE);
+}
+
+static void rtl_ni_dma_hw_reset(struct rtl_ni_dma *dma)
+{
+	void __iomem *base = dma->base;
+
+	/*
+	 * OEM ca_ni_dma_lso_reset() asserts BOTH DMA_CTRL_RESET (BIT 8) and
+	 * DMA_AFT_CTRL_RESET (BIT 31).  Because DMA_AFT runs inline downstream
+	 * of DMA_LSO (Padding by DMAAFT), pulsing only DMA_CTRL_RESET leaves a
+	 * wedged AFT block stuck and freezes DMA_VP_READ at 0 permanently.
+	 */
+	writel(readl(base + DMA_CTRL) | DMA_CTRL_RESET, base + DMA_CTRL);
+	writel(readl(base + DMA_AFT_CTRL) | DMA_AFT_CTRL_RESET,
+	       base + DMA_AFT_CTRL);
+	udelay(10);
+	writel(readl(base + DMA_CTRL) & ~(DMA_CTRL_RESET | DMA_CTRL_ENABLE),
+	       base + DMA_CTRL);
+	writel(readl(base + DMA_AFT_CTRL) & ~DMA_AFT_CTRL_RESET,
+	       base + DMA_AFT_CTRL);
+	readl(base + DMA_AFT_CTRL);
+}
+
+u32 rtl_ni_dma_debug0(struct rtl_ni_dma *dma)
+{
+	return readl(dma->base + DMA_LSO_DEBUG0);
+}
+
+bool rtl_ni_dma_is_stuck(struct rtl_ni_dma *dma)
+{
+	u32 dbg0 = rtl_ni_dma_debug0(dma);
+
+	return FIELD_GET(DMA_LSO_DEBUG0_FSM_MASK, dbg0) ==
+	       DMA_LSO_DEBUG0_FSM_STUCK;
+}
+
+void rtl_ni_dma_dump_debug(struct rtl_ni_dma *dma)
+{
+	void __iomem *base = dma->base;
+	void __iomem *vp9 = base + DMA_VP(RTL_NI_WIFI_VP_FIRST);
+	void __iomem *vp10 = base + DMA_VP(RTL_NI_WIFI_VP_FIRST + 1);
+
+	dev_warn_ratelimited(dma->dev,
+			     "DMA_LSO: ctrl=%08x aft=%08x dbg=%08x/%08x/%08x des=%08x/%08x para=%08x/%08x sel=%08x ss=%08x\n",
+			     readl(base + DMA_CTRL),
+			     readl(base + DMA_AFT_CTRL),
+			     readl(base + DMA_LSO_DEBUG0),
+			     readl(base + DMA_LSO_DEBUG1),
+			     readl(base + DMA_LSO_DEBUG2),
+			     readl(base + DMA_LSO_TX_DES_WORD0),
+			     readl(base + DMA_LSO_TX_DES_WORD1),
+			     readl(base + DMA_LSO_PARA_WORD0),
+			     readl(base + DMA_LSO_PARA_WORD1),
+			     readl(base + DMA_AXI_USER_SELECT),
+			     readl(base + DMA_SS_CTRL));
+	dev_warn_ratelimited(dma->dev,
+			     "DMA_LSO Wi-Fi VPs: vp9(en=%02x w=%u r=%u) vp10(en=%02x w=%u r=%u)\n",
+			     readl(vp9 + DMA_VP_ENABLE),
+			     readl(vp9 + DMA_VP_WRITE) &
+			     (RTL_NI_WIFI_UPLINK_ENTRIES - 1),
+			     readl(vp9 + DMA_VP_READ) &
+			     (RTL_NI_WIFI_UPLINK_ENTRIES - 1),
+			     readl(vp10 + DMA_VP_ENABLE),
+			     readl(vp10 + DMA_VP_WRITE) &
+			     (RTL_NI_WIFI_UPLINK_ENTRIES - 1),
+			     readl(vp10 + DMA_VP_READ) &
+			     (RTL_NI_WIFI_UPLINK_ENTRIES - 1));
 }
 
 int rtl_ni_dma_alloc(struct rtl9617c_ni *ni)
@@ -774,6 +882,9 @@ static int rtl_ni_dma_ring_start(struct rtl_ni_dma *dma,
 	ring->tail = 0;
 	ring->zc_in_flight = 0;
 	ring->zc_skbs = 0;
+	ring->last_hw = 0;
+	ring->stuck_ticks = 0;
+	ring->stuck_long = false;
 	ring->idle_drain_armed = false;
 	ring->stopped = false;
 
@@ -801,10 +912,7 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 	u32 val;
 	int ret;
 
-	writel(readl(base + DMA_CTRL) | DMA_CTRL_RESET, base + DMA_CTRL);
-	udelay(10);
-	writel(readl(base + DMA_CTRL) & ~(DMA_CTRL_RESET | DMA_CTRL_ENABLE),
-	       base + DMA_CTRL);
+	rtl_ni_dma_hw_reset(dma);
 
 	for (i = 0; i < dma->num_rings; i++) {
 		ret = rtl_ni_dma_ring_start(dma, &dma->rings[i]);
@@ -828,6 +936,7 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 	val = readl(base + DMA_AXI_CONFIG);
 	writel((val & ~DMA_AXI_CONFIG_MASK) | DMA_AXI_CONFIG_INIT,
 	       base + DMA_AXI_CONFIG);
+	rtl_ni_dma_axi_reorder(dma);
 	writel(readl(base + DMA_SS_CTRL) | DMA_SS_CTRL_EN | ss_mask,
 	       base + DMA_SS_CTRL);
 	writel(DMA_AFT_CTRL_INIT, base + DMA_AFT_CTRL);
@@ -838,32 +947,35 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 void rtl_ni_dma_stop(struct rtl_ni_dma *dma)
 {
 	void __iomem *base = dma->base;
+	bool stuck = rtl_ni_dma_is_stuck(dma);
 	unsigned int i;
 
 	/*
 	 * Wait briefly for each enabled VP to retire already-submitted
 	 * descriptors (ring locks are held, so no new TX can enqueue) before
-	 * disabling VPs and pulsing DMA_CTRL_RESET.
+	 * disabling VPs and pulsing DMA_CTRL_RESET + DMA_AFT_CTRL_RESET.
+	 * Skip the busy-wait if DMA_LSO is already wedged in stuck FSM state.
 	 */
-	for (i = 0; i < dma->num_rings; i++) {
-		void __iomem *vp = rtl_ni_dma_vp(dma, &dma->rings[i]);
-		u32 target, hw;
+	if (!stuck) {
+		for (i = 0; i < dma->num_rings; i++) {
+			void __iomem *vp = rtl_ni_dma_vp(dma, &dma->rings[i]);
+			u32 target, hw;
 
-		if (!(readl(vp + DMA_VP_ENABLE) & DMA_VP_ENABLE_EN))
-			continue;
-		target = readl(vp + DMA_VP_WRITE) & RTL_NI_DMA_MASK;
-		readl_poll_timeout_atomic(vp + DMA_VP_READ, hw,
-					  (hw & RTL_NI_DMA_MASK) == target,
-					  10, 2000);
+			if (!(readl(vp + DMA_VP_ENABLE) & DMA_VP_ENABLE_EN))
+				continue;
+			target = readl(vp + DMA_VP_WRITE) & RTL_NI_DMA_MASK;
+			readl_poll_timeout_atomic(vp + DMA_VP_READ, hw,
+						  (hw & RTL_NI_DMA_MASK) == target,
+						  10, 2000);
+		}
 	}
 
-	for (i = 0; i < dma->num_rings; i++)
-		writel(0, rtl_ni_dma_vp(dma, &dma->rings[i]) + DMA_VP_ENABLE);
+	/* Disable every VP (ARM, PE offload, and WFO) before global reset. */
+	for (i = 0; i < DMA_VP_COUNT; i++)
+		writel(0, base + DMA_VP(i) + DMA_VP_ENABLE);
 	udelay(20);
 	writel(readl(base + DMA_CTRL) & ~DMA_CTRL_ENABLE, base + DMA_CTRL);
-	writel(readl(base + DMA_CTRL) | DMA_CTRL_RESET, base + DMA_CTRL);
-	udelay(10);
-	writel(readl(base + DMA_CTRL) & ~DMA_CTRL_RESET, base + DMA_CTRL);
+	rtl_ni_dma_hw_reset(dma);
 
 	for (i = 0; i < dma->num_rings; i++)
 		rtl_ni_dma_ring_drain(dma, &dma->rings[i]);
@@ -956,8 +1068,9 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	u32 seg_len[MAX_SKB_FRAGS + 1];
 	u8 seg_type[MAX_SKB_FRAGS + 1];
 	struct rtl_ni_tx_hdr hdr;
-	unsigned int nr_segs = 0;
+	unsigned int nr_segs = 0, needed;
 	unsigned int idx, i;
+	int split_seg = -1;
 	int err = -EFAULT;
 	void *hdr_buf;
 
@@ -1008,15 +1121,39 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	if (!nr_segs)
 		return -EINVAL;
 
-	/* Re-check ring space against exact descriptor chain length (1 + nr_segs). */
+	/*
+	 * Taurus DMA_LSO multi-descriptor silicon erratum workaround (OEM
+	 * ca-ne.ko __ca_ni_start_xmit_by_specific_vp if_seperate_first_data):
+	 * a multi-descriptor chain whose ending write pointer lands on 7 mod 8
+	 * corrupts/interleaves DMA_LSO packet boundaries across VPs and can
+	 * wedge the engine mid-descriptor.  Split the first >12 B data segment
+	 * into 12 B + remainder so new_head lands on 0 mod 8 instead of 7.
+	 */
+	idx = ring->head;
+	needed = 1 + nr_segs;
+	if (((idx + needed) & 7U) == 7U) {
+		for (i = 0; i < nr_segs; i++) {
+			if (seg_len[i] > 12U) {
+				split_seg = i;
+				needed++;
+				break;
+			}
+		}
+		if (split_seg < 0) {
+			i = nr_segs;
+			err = -EOPNOTSUPP;
+			goto err_unmap;
+		}
+	}
+
+	/* Re-check ring space against exact descriptor chain length. */
 	rtl_ni_dma_ring_reclaim(dma, ring);
-	if (!rtl_ni_dma_ring_avail(ring, 1 + nr_segs)) {
+	if (!rtl_ni_dma_ring_avail(ring, needed)) {
 		i = nr_segs;
 		err = -ENOSPC;
 		goto err_unmap;
 	}
 
-	idx = ring->head;
 	hdr_buf = ring->hdrs + idx * RTL_NI_DMA_HDR_LEN;
 	memset(hdr_buf, 0, RTL_NI_DMA_HDR_LEN);
 	rtl_ni_tx_hdr_build(&hdr, frame, skb->len,
@@ -1036,15 +1173,33 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
 	idx = (idx + 1) & RTL_NI_DMA_MASK;
 
-	/* Descriptors 1..nr_segs: linear head + page fragments, EOF on last. */
+	/* Descriptors 1..nr_segs (+ optional 12 B split): EOF on last. */
 	for (i = 0; i < nr_segs; i++) {
 		bool is_last = (i == nr_segs - 1);
-		struct rtl_ni_tx_slot *slot = &ring->slots[idx];
+		struct rtl_ni_tx_slot *slot;
 
-		ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
-		ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i],
-									false, is_last,
-									false, false));
+		if ((int)i == split_seg) {
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(12U,
+										false, false,
+										false, false));
+			ring->slots[idx].skb = NULL;
+			ring->slots[idx].dma = 0;
+			ring->slots[idx].len = 0;
+			ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
+			idx = (idx + 1) & RTL_NI_DMA_MASK;
+
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i] + 12U));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i] - 12U,
+										false, is_last,
+										false, false));
+		} else {
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i],
+										false, is_last,
+										false, false));
+		}
+		slot = &ring->slots[idx];
 		slot->skb = is_last ? skb : NULL;
 		slot->dma = seg_dma[i];
 		slot->len = seg_len[i];
@@ -1152,7 +1307,9 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	bool allow_sg = !frame->raw_payload && !prefix &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
 	bool use_sg = allow_sg &&
-		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK);
+		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK ||
+		       ((((ring->head + 1) & 7U) == 7U) &&
+			skb->ip_summed != CHECKSUM_PARTIAL && !skb_is_gso(skb)));
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
 					  (RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN);
 	struct rtl_ni_tx_hdr hdr;
@@ -1176,7 +1333,8 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 
 	if (use_sg) {
 		unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
-		unsigned int needed = 1 + (skb_headlen(skb) > 0 ? 1 : 0) + nr_frags;
+		unsigned int needed = 1 + (skb_headlen(skb) > 0 ? 1 : 0) +
+				      nr_frags + 1;
 
 		rtl_ni_dma_ring_reclaim(dma, ring);
 		if (!rtl_ni_dma_ring_avail(ring, needed))
@@ -1357,6 +1515,14 @@ int rtl_ni_dma_wifi_vp_start(struct rtl_ni_dma *dma, unsigned int vp,
 	if (ret)
 		return ret;
 	writel(0, reg + DMA_VP_HEADER_A);
+	/*
+	 * Taurus DMA_LSO VP_READ only resets to 0 on global DMA_CTRL_RESET.
+	 * Sync VP_WRITE to the live VP_READ cursor before enabling the VP so
+	 * DMA_LSO cannot fetch zeroed descriptors and wedge all VPs.
+	 */
+	val = readl(reg + DMA_VP_READ) & ((1U << order) - 1);
+	writel(val, reg + DMA_VP_WRITE);
+	readl(reg + DMA_VP_WRITE);
 	val = readl(base + DMA_AXI_USER_SELECT);
 	val &= ~DMA_AXI_USER_SEL_MASK(vp);
 	writel(val, base + DMA_AXI_USER_SELECT);

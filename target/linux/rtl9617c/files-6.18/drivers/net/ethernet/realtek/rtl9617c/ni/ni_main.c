@@ -192,7 +192,7 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 {
 	struct rtl9617c_ni *ni = container_of(timer, struct rtl9617c_ni, timer);
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
-	bool need_restart = false;
+	bool need_restart = false, stuck_detected = false;
 	unsigned int c, q;
 	unsigned long flags;
 
@@ -219,6 +219,33 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 		if (ring->stopped || ring->zc_skbs) {
 			bool zc_pending = rtl_ni_dma_ring_reclaim_timer(&ni->dma,
 									ring);
+			unsigned int hw = rtl_ni_dma_ring_hw_read(&ni->dma,
+								  ring);
+			unsigned int pending = (ring->head - hw) &
+					       RTL_NI_DMA_MASK;
+
+			if (pending >= 48 && hw == ring->last_hw) {
+				u32 dbg0 = rtl_ni_dma_debug0(&ni->dma);
+
+				if (rtl_ni_dma_is_stuck(&ni->dma)) {
+					if (++ring->stuck_ticks >= 50) {
+						ring->stuck_ticks = 0;
+						stuck_detected = true;
+					}
+				} else if (dbg0) {
+					if (++ring->stuck_ticks >= 2500) {
+						ring->stuck_ticks = 0;
+						ring->stuck_long = true;
+						stuck_detected = true;
+					}
+				} else {
+					ring->stuck_ticks = 0;
+				}
+			} else {
+				ring->last_hw = hw;
+				ring->stuck_ticks = 0;
+				ring->stuck_long = false;
+			}
 
 			if (ring->stopped) {
 				if (rtl_ni_dma_ring_avail(ring, 1))
@@ -231,6 +258,8 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 		}
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
+	if (unlikely(stuck_detected))
+		schedule_work(&ni->tx_timeout_work);
 
 	spin_lock_irqsave(&ni->timer_lock, flags);
 	if (ni->tx_closing) {
@@ -280,7 +309,7 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	}
 
 	if (frame->oam || frame->raw_payload || frame->prefix_length > 0 ||
-	    num_rings <= 1)
+	    num_rings <= 1 || READ_ONCE(rtl_ni_tx_sg))
 		q = 0;
 	else if (multiq)
 		q = skb_get_queue_mapping(skb) % num_rings;
@@ -345,21 +374,27 @@ void rtl_ni_tx_restart(struct rtl9617c_ni *ni)
 	bool restarted = false;
 	int ret = 0;
 
+	rtl_ni_wifi_pre_dma_reset(ni);
+
 	mutex_lock(&ni->lock);
 	if (!ni->engine_started || !ni->users || READ_ONCE(ni->tx_closing)) {
 		mutex_unlock(&ni->lock);
+		rtl_ni_wifi_post_dma_reset(ni);
 		return;
 	}
 	rtl_ni_tx_rings_lock(ni, &flags);
 	rtl_ni_dma_stop(&ni->dma);
 	ret = rtl_ni_dma_start(&ni->dma);
 	if (!ret) {
+		rtl_ni_wifi_rearm_vps(ni);
 		for (q = 0; q < ni->dma.num_rings; q++)
 			rtl_ni_wake_ring(ni, &ni->dma.rings[q]);
 		restarted = true;
 	}
 	rtl_ni_tx_rings_unlock(ni, flags);
 	mutex_unlock(&ni->lock);
+
+	rtl_ni_wifi_post_dma_reset(ni);
 
 	if (ret)
 		dev_err(ni->dev, "TX DMA restart failed: %d\n", ret);
@@ -370,32 +405,62 @@ void rtl_ni_tx_restart(struct rtl9617c_ni *ni)
 /*
  * A stopped TX queue whose ring has room again was missed by the wake-up
  * path.  Wake it directly instead of resetting the whole DMA engine, which
- * drops every in-flight frame on all rings and re-arms the PE VPs.
+ * drops every in-flight frame on all rings and re-arms the PE/WFO VPs.
+ * Also skip a redundant reset when an earlier timeout work already cleared
+ * every ring and DMA_LSO is not stuck.
  */
 static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 {
-	bool recovered = false;
+	bool any_still_stopped = false;
+	bool any_woken = false;
+	bool any_stuck_pending = false;
+	bool any_long_stuck = false;
 	unsigned long flags;
 	unsigned int q;
 
 	for (q = 0; q < ni->dma.num_rings; q++) {
 		struct rtl_ni_dma_ring *ring = &ni->dma.rings[q];
+		unsigned int hw, pending;
 
 		spin_lock_irqsave(&ring->lock, flags);
 		rtl_ni_dma_ring_reclaim(&ni->dma, ring);
+		hw = rtl_ni_dma_ring_hw_read(&ni->dma, ring);
+		pending = (ring->head - hw) & RTL_NI_DMA_MASK;
 		dev_warn_ratelimited(ni->dev,
 				     "TX ring %u: head=%u tail=%u hw=%u stopped=%d zc_skbs=%u timer_armed=%d\n",
-				     q, ring->head, ring->tail,
-				     rtl_ni_dma_ring_hw_read(&ni->dma, ring),
+				     q, ring->head, ring->tail, hw,
 				     ring->stopped, ring->zc_skbs,
 				     READ_ONCE(ni->timer_armed));
-		if (ring->stopped && rtl_ni_dma_ring_avail(ring, 1)) {
-			rtl_ni_wake_ring(ni, ring);
-			recovered = true;
+		if (pending >= 48) {
+			any_stuck_pending = true;
+			if (ring->stuck_long)
+				any_long_stuck = true;
+		} else {
+			ring->stuck_long = false;
+		}
+		if (ring->stopped) {
+			if (rtl_ni_dma_ring_avail(ring, 1)) {
+				rtl_ni_wake_ring(ni, ring);
+				any_woken = true;
+			} else {
+				any_still_stopped = true;
+			}
 		}
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
-	return recovered;
+
+	if (any_still_stopped ||
+	    (any_stuck_pending &&
+	     (rtl_ni_dma_is_stuck(&ni->dma) || any_long_stuck)))
+		return false;
+
+	if (any_woken)
+		dev_warn_ratelimited(ni->dev,
+				     "TX stall cleared by waking stopped ring, no DMA reset\n");
+	else
+		dev_warn_ratelimited(ni->dev,
+				     "TX timeout skipped: no ring stopped and DMA_LSO not stuck\n");
+	return true;
 }
 
 static void rtl_ni_tx_timeout_work_fn(struct work_struct *work)
@@ -406,11 +471,10 @@ static void rtl_ni_tx_timeout_work_fn(struct work_struct *work)
 	if (READ_ONCE(ni->tx_closing))
 		return;
 	if (rtl_ni_tx_soft_recover(ni)) {
-		dev_warn_ratelimited(ni->dev,
-				     "TX stall cleared by waking stopped ring, no DMA reset\n");
 		rtl_ni_kick_timer(ni);
 		return;
 	}
+	rtl_ni_dma_dump_debug(&ni->dma);
 	rtl_ni_tx_restart(ni);
 }
 
@@ -729,6 +793,12 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "devm_mutex_init(lock) failed: %d\n", ret);
 		return ret;
 	}
+	ret = devm_mutex_init(dev, &ni->wifi_reset_lock);
+	if (ret) {
+		dev_err(dev, "devm_mutex_init(wifi_reset_lock) failed: %d\n",
+			ret);
+		return ret;
+	}
 	ret = devm_mutex_init(dev, &ni->mib_lock);
 	if (ret) {
 		dev_err(dev, "devm_mutex_init(mib_lock) failed: %d\n", ret);
@@ -760,6 +830,22 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "ioremap dma failed: %ld\n",
 			PTR_ERR(ni->dma.base));
 		return PTR_ERR(ni->dma.base);
+	}
+	{
+		struct resource *dma_axi_res;
+
+		dma_axi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							   "dma-axi");
+		if (dma_axi_res) {
+			ni->dma.axi = devm_ioremap_resource(dev, dma_axi_res);
+			if (IS_ERR(ni->dma.axi)) {
+				dev_err(dev, "ioremap dma-axi failed: %ld\n",
+					PTR_ERR(ni->dma.axi));
+				return PTR_ERR(ni->dma.axi);
+			}
+		} else {
+			dev_warn(dev, "DT omits dma-axi; DMA_LSO AXI reorder not initialized\n");
+		}
 	}
 	ni->qm.axi = devm_platform_ioremap_resource_byname(pdev, "qm-axi");
 	if (IS_ERR(ni->qm.axi)) {

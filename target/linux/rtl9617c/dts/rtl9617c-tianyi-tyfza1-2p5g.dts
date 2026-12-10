@@ -130,25 +130,26 @@
 			label = "reset";
 			linux,code = <KEY_RESTART>;
 			gpios = <&gpio_bank0 8 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
 		wps {
 			label = "wps";
 			linux,code = <KEY_WPS_BUTTON>;
 			gpios = <&gpio_bank3 7 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
 		wifi {
 			label = "wifi";
 			linux,code = <KEY_RFKILL>;
 			gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
-			debounce-interval = <60>;
+			debounce-interval = <100>;
 		};
-		/*
-		 * Stock DTB's btn_led (gpio_bank2 2) collides with voip_spi
-		 * (GPIO_200..203) wired to the PEF31001 SLIC; omit it so FXS
-		 * owns PER_SPI cleanly.
-		 */
+		led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			gpios = <&gpio_bank2 2 GPIO_ACTIVE_LOW>;
+			debounce-interval = <100>;
+		};
 	};
 };
 
@@ -270,6 +271,17 @@
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_radio0>;
 		nvmem-cell-names = "wifi-calibration";
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_5G";
+				active-low;
+			};
+		};
 	};
 };
 
@@ -286,6 +298,17 @@
 		realtek,rfe-type = <54>;
 		nvmem-cells = <&wifi_cal_radio1>;
 		nvmem-cell-names = "wifi-calibration";
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_2G";
+				active-low;
+			};
+		};
 	};
 };
 
@@ -436,9 +459,12 @@
 	};
 };
 
-/* SoC TMS sensor reads 12C low per factory xtemp calibration; report raw + 12C */
+/*
+ * Match stock Tianyi chipspec net calibration:
+ * dal_rtl8277c_switch_thermal_get (raw - 5C) + /etc/xtemp.cal (+12C) = raw + 7C
+ */
 &cpu_thermal {
-	deviation = <0xffffd120>;
+	deviation = <0xffffe4a8>;
 };
 
 &serdes {

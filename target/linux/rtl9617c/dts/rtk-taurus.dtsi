@@ -1214,8 +1214,10 @@
 			      <4 0xf7001000 0 0x1000>,
 			      <4 0xf432d000 0 0x1000>,
 			      <4 0xf4320098 0 0x4>,
-			      <4 0xf432f000 0 0x1000>;
-			reg-names = "ni", "dma", "qm-axi", "reset", "fe-axi";
+			      <4 0xf432f000 0 0x1000>,
+			      <4 0xf432e000 0 0x1000>;
+			reg-names = "ni", "dma", "qm-axi", "reset", "fe-axi",
+				    "dma-axi";
 			interrupts = <GIC_SPI TAURUS_IRQ_GLB_QM_CPU_FIFO0_REQ IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI TAURUS_IRQ_GLB_QM_CPU_FIFO1_REQ IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI TAURUS_IRQ_GLB_QM_CPU_FIFO2_REQ IRQ_TYPE_LEVEL_HIGH>,

@@ -163,10 +163,17 @@ module_param_cb(tso_v6, &rtl_ni_offload_param_ops, &rtl_ni_tso_v6, 0644);
 MODULE_PARM_DESC(tso_v6,
 		 "Also allow IPv6/TCP segmentation offload (default 0)");
 
-bool rtl_ni_tx_sg = true;
+/*
+ * Multi-descriptor TX SG is disabled by default: on Taurus RTL9617C silicon,
+ * concurrent multi-descriptor ARM TX alongside WFO PE0 uplink (VP 9/10) can
+ * cross-contaminate frames across VPs and wedge DMA_LSO mid-descriptor.
+ * Single-descriptor TX across all 4 per-CPU VPs {8,1,2,3} runs lock-free at
+ * full line rate alongside WFO with zero cross-VP corruption or stalls.
+ */
+bool rtl_ni_tx_sg;
 module_param_cb(tx_sg, &rtl_ni_offload_param_ops, &rtl_ni_tx_sg, 0644);
 MODULE_PARM_DESC(tx_sg,
-		 "Zero-copy multi-descriptor TX scatter-gather + 64 KiB TSO (default 1)");
+		 "Zero-copy multi-descriptor TX scatter-gather + 64 KiB TSO (default 0)");
 
 bool rtl_ni_tx_multivp = true;
 module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644);
@@ -733,6 +740,7 @@ static void rtl_ni_dma_ring_drain(struct rtl_ni_dma *dma,
 	ring->zc_skbs = 0;
 	ring->last_hw = 0;
 	ring->stuck_ticks = 0;
+	ring->stuck_long = false;
 	ring->idle_drain_armed = false;
 	ring->head = 0;
 	ring->tail = 0;
@@ -777,9 +785,14 @@ static void rtl_ni_dma_hw_reset(struct rtl_ni_dma *dma)
 	readl(base + DMA_AFT_CTRL);
 }
 
+u32 rtl_ni_dma_debug0(struct rtl_ni_dma *dma)
+{
+	return readl(dma->base + DMA_LSO_DEBUG0);
+}
+
 bool rtl_ni_dma_is_stuck(struct rtl_ni_dma *dma)
 {
-	u32 dbg0 = readl(dma->base + DMA_LSO_DEBUG0);
+	u32 dbg0 = rtl_ni_dma_debug0(dma);
 
 	return FIELD_GET(DMA_LSO_DEBUG0_FSM_MASK, dbg0) ==
 	       DMA_LSO_DEBUG0_FSM_STUCK;
@@ -871,6 +884,7 @@ static int rtl_ni_dma_ring_start(struct rtl_ni_dma *dma,
 	ring->zc_skbs = 0;
 	ring->last_hw = 0;
 	ring->stuck_ticks = 0;
+	ring->stuck_long = false;
 	ring->idle_drain_armed = false;
 	ring->stopped = false;
 
@@ -1054,8 +1068,9 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	u32 seg_len[MAX_SKB_FRAGS + 1];
 	u8 seg_type[MAX_SKB_FRAGS + 1];
 	struct rtl_ni_tx_hdr hdr;
-	unsigned int nr_segs = 0;
+	unsigned int nr_segs = 0, needed;
 	unsigned int idx, i;
+	int split_seg = -1;
 	int err = -EFAULT;
 	void *hdr_buf;
 
@@ -1106,15 +1121,39 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	if (!nr_segs)
 		return -EINVAL;
 
-	/* Re-check ring space against exact descriptor chain length (1 + nr_segs). */
+	/*
+	 * Taurus DMA_LSO multi-descriptor silicon erratum workaround (OEM
+	 * ca-ne.ko __ca_ni_start_xmit_by_specific_vp if_seperate_first_data):
+	 * a multi-descriptor chain whose ending write pointer lands on 7 mod 8
+	 * corrupts/interleaves DMA_LSO packet boundaries across VPs and can
+	 * wedge the engine mid-descriptor.  Split the first >12 B data segment
+	 * into 12 B + remainder so new_head lands on 0 mod 8 instead of 7.
+	 */
+	idx = ring->head;
+	needed = 1 + nr_segs;
+	if (((idx + needed) & 7U) == 7U) {
+		for (i = 0; i < nr_segs; i++) {
+			if (seg_len[i] > 12U) {
+				split_seg = i;
+				needed++;
+				break;
+			}
+		}
+		if (split_seg < 0) {
+			i = nr_segs;
+			err = -EOPNOTSUPP;
+			goto err_unmap;
+		}
+	}
+
+	/* Re-check ring space against exact descriptor chain length. */
 	rtl_ni_dma_ring_reclaim(dma, ring);
-	if (!rtl_ni_dma_ring_avail(ring, 1 + nr_segs)) {
+	if (!rtl_ni_dma_ring_avail(ring, needed)) {
 		i = nr_segs;
 		err = -ENOSPC;
 		goto err_unmap;
 	}
 
-	idx = ring->head;
 	hdr_buf = ring->hdrs + idx * RTL_NI_DMA_HDR_LEN;
 	memset(hdr_buf, 0, RTL_NI_DMA_HDR_LEN);
 	rtl_ni_tx_hdr_build(&hdr, frame, skb->len,
@@ -1134,15 +1173,33 @@ static int rtl_ni_dma_ring_xmit_sg(struct rtl_ni_dma *dma,
 	ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
 	idx = (idx + 1) & RTL_NI_DMA_MASK;
 
-	/* Descriptors 1..nr_segs: linear head + page fragments, EOF on last. */
+	/* Descriptors 1..nr_segs (+ optional 12 B split): EOF on last. */
 	for (i = 0; i < nr_segs; i++) {
 		bool is_last = (i == nr_segs - 1);
-		struct rtl_ni_tx_slot *slot = &ring->slots[idx];
+		struct rtl_ni_tx_slot *slot;
 
-		ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
-		ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i],
-									false, is_last,
-									false, false));
+		if ((int)i == split_seg) {
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(12U,
+										false, false,
+										false, false));
+			ring->slots[idx].skb = NULL;
+			ring->slots[idx].dma = 0;
+			ring->slots[idx].len = 0;
+			ring->slots[idx].map_type = RTL_NI_TX_MAP_NONE;
+			idx = (idx + 1) & RTL_NI_DMA_MASK;
+
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i] + 12U));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i] - 12U,
+										false, is_last,
+										false, false));
+		} else {
+			ring->desc[idx].addr = cpu_to_le32(lower_32_bits(seg_dma[i]));
+			ring->desc[idx].ctrl = cpu_to_le32(rtl_ni_dma_desc_ctrl(seg_len[i],
+										false, is_last,
+										false, false));
+		}
+		slot = &ring->slots[idx];
 		slot->skb = is_last ? skb : NULL;
 		slot->dma = seg_dma[i];
 		slot->len = seg_len[i];
@@ -1250,7 +1307,9 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	bool allow_sg = !frame->raw_payload && !prefix &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
 	bool use_sg = allow_sg &&
-		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK);
+		      (skb_is_nonlinear(skb) || skb->len > RTL_NI_TX_COPYBREAK ||
+		       ((((ring->head + 1) & 7U) == 7U) &&
+			skb->ip_summed != CHECKSUM_PARTIAL && !skb_is_gso(skb)));
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
 					  (RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN);
 	struct rtl_ni_tx_hdr hdr;
@@ -1274,7 +1333,8 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 
 	if (use_sg) {
 		unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
-		unsigned int needed = 1 + (skb_headlen(skb) > 0 ? 1 : 0) + nr_frags;
+		unsigned int needed = 1 + (skb_headlen(skb) > 0 ? 1 : 0) +
+				      nr_frags + 1;
 
 		rtl_ni_dma_ring_reclaim(dma, ring);
 		if (!rtl_ni_dma_ring_avail(ring, needed))

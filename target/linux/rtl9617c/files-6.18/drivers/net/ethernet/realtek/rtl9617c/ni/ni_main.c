@@ -223,15 +223,27 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 			unsigned int pending = (ring->head - hw) &
 					       RTL_NI_DMA_MASK;
 
-			if (pending >= 48 && hw == ring->last_hw &&
-			    rtl_ni_dma_is_stuck(&ni->dma)) {
-				if (++ring->stuck_ticks >= 50) {
+			if (pending >= 48 && hw == ring->last_hw) {
+				u32 dbg0 = rtl_ni_dma_debug0(&ni->dma);
+
+				if (rtl_ni_dma_is_stuck(&ni->dma)) {
+					if (++ring->stuck_ticks >= 50) {
+						ring->stuck_ticks = 0;
+						stuck_detected = true;
+					}
+				} else if (dbg0) {
+					if (++ring->stuck_ticks >= 2500) {
+						ring->stuck_ticks = 0;
+						ring->stuck_long = true;
+						stuck_detected = true;
+					}
+				} else {
 					ring->stuck_ticks = 0;
-					stuck_detected = true;
 				}
 			} else {
 				ring->last_hw = hw;
 				ring->stuck_ticks = 0;
+				ring->stuck_long = false;
 			}
 
 			if (ring->stopped) {
@@ -296,7 +308,7 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	}
 
 	if (frame->oam || frame->raw_payload || frame->prefix_length > 0 ||
-	    num_rings <= 1)
+	    num_rings <= 1 || READ_ONCE(rtl_ni_tx_sg))
 		q = 0;
 	else if (multiq)
 		q = skb_get_queue_mapping(skb) % num_rings;
@@ -401,6 +413,7 @@ static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 	bool any_still_stopped = false;
 	bool any_woken = false;
 	bool any_stuck_pending = false;
+	bool any_long_stuck = false;
 	unsigned long flags;
 	unsigned int q;
 
@@ -417,8 +430,13 @@ static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 				     q, ring->head, ring->tail, hw,
 				     ring->stopped, ring->zc_skbs,
 				     READ_ONCE(ni->timer_armed));
-		if (pending >= 48)
+		if (pending >= 48) {
 			any_stuck_pending = true;
+			if (ring->stuck_long)
+				any_long_stuck = true;
+		} else {
+			ring->stuck_long = false;
+		}
 		if (ring->stopped) {
 			if (rtl_ni_dma_ring_avail(ring, 1)) {
 				rtl_ni_wake_ring(ni, ring);
@@ -431,7 +449,8 @@ static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 	}
 
 	if (any_still_stopped ||
-	    (any_stuck_pending && rtl_ni_dma_is_stuck(&ni->dma)))
+	    (any_stuck_pending &&
+	     (rtl_ni_dma_is_stuck(&ni->dma) || any_long_stuck)))
 		return false;
 
 	if (any_woken)

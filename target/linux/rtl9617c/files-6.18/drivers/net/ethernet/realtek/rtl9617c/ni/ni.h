@@ -114,7 +114,8 @@ struct rtl_ni_dma_ring {
 	unsigned int zc_in_flight;
 	unsigned int zc_skbs;
 	u16 last_hw;
-	u8 stuck_ticks;
+	u16 stuck_ticks;
+	bool stuck_long;
 	bool idle_drain_armed;
 	bool stopped;
 };
@@ -403,6 +404,7 @@ void rtl_ni_notify_dma_reset(void);
 int rtl_ni_dma_alloc(struct rtl9617c_ni *ni);
 int rtl_ni_dma_start(struct rtl_ni_dma *dma);
 void rtl_ni_dma_stop(struct rtl_ni_dma *dma);
+u32 rtl_ni_dma_debug0(struct rtl_ni_dma *dma);
 bool rtl_ni_dma_is_stuck(struct rtl_ni_dma *dma);
 void rtl_ni_dma_dump_debug(struct rtl_ni_dma *dma);
 void rtl_ni_wifi_pre_dma_reset(struct rtl9617c_ni *ni);

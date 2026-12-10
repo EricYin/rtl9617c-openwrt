@@ -472,6 +472,9 @@
 							pon_sn: pon-serial@1020 {
 								reg = <0x1020 0x10>;
 							};
+							device_sn: device-serial@1030 {
+								reg = <0x1030 0x20>;
+							};
 							pon_vendor_id: pon-vendor-id@1050 {
 								reg = <0x1050 0x10>;
 							};
@@ -489,8 +492,6 @@
 							};
 							omcc_version: omcc-version@10d0 {
 								reg = <0x10d0 0x10>;
-							device_sn: device-serial@1030 {
-								reg = <0x1030 0x20>;
 							};
 							wifi_cal_5g: wifi-calibration@2000 {
 								reg = <0x2000 0x1000>;

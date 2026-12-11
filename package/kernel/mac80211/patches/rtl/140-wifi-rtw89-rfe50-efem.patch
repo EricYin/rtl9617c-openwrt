@@ -1,0 +1,65 @@
+From: TYFCA1 port <tyfca1@localhost>
+Subject: [PATCH] wifi: rtw89: treat rfe_type 50 as eFEM on TYFCA1
+
+
+The RTL8192XB on this board reports rfe_type 50 from efuse and drives two
+external RTK66287 front-end modules, one per RF path.  Upstream rtw89 starts
+its eFEM range at 51, so rfe 50 is classified as iFEM and three things go
+wrong at once:
+
+  - rtw8192xb_fem_setup() leaves epa_2g/elna_2g clear, so the external PA
+    and LNA are never enabled;
+  - rtw8192xb_rfe_gpio() falls through every branch, so
+    rtw89_phy_route_rfe_gpio() is never called and the RFE_SEL/GPIO function
+    registers are never programmed.  The PAPE/TRSW/LNAON control lines of
+    both RTK66287 stay floating;
+  - rtw8192xb_bb_cal_txpwr_ref() picks base_cw_0db 0x27 instead of 0x21,
+    shifting the TSSI reference codeword by six s10.3 units (6 dB).
+
+The board still beacons, so a peer can see the SSID, but nothing gets back:
+association never completes and the link is unusable even at 0.5 m.
+
+The rfe 50 register tables themselves are not at fault.  Comparing the
+vendor image's /etc/conf/rtl8192xbe/RFE50/{PHY_REG,PHY_REG_GAIN,RadioA,
+RadioB}.txt against rtw89_8192xb_ap_rfe50_* shows a byte-for-byte match
+(1417/128/487/406 writes, zero mismatches), so the whole difference lives in
+the code paths above.  The vendor driver decides eFEM from a flash flag
+(CONFIG_RTW_EFEM_IDENTIFY_WITH_FLASH) rather than from rfe_type, which is why
+rfe 50 there still gets the external FEM treatment.
+
+Route rfe 50 through the existing eFEM paths.  The GPIO map and polarity are
+the ones already used for rfe 53/54/94.
+
+Signed-off-by: TYFCA1 port <tyfca1@localhost>
+---
+--- a/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+@@ -541,7 +541,7 @@
+ {
+ 	u8 rfe_type = rtwdev->efuse.rfe_type;
+ 
+-	return (rfe_type > 50 && rfe_type < 90) || rfe_type >= 100;
++	return ((rfe_type >= 50 && rfe_type < 90) || rfe_type >= 100) && (rfe_type != 50 || of_machine_is_compatible("tianyi,tyfca1-2p5g"));
+ }
+ 
+ static void rtw8192xb_efuse_parsing_tssi(struct rtw89_dev *rtwdev,
+@@ -1520,7 +1520,8 @@
+ 	u8 pape = 0x4, trsw = 0x4, lnaon = 0x8;
+ 	enum rtw89_rf_path path;
+ 
+-	if (rfe_type == 53 || rfe_type == 54 || rfe_type == 94) {
++	if (rfe_type == 53 || rfe_type == 54 || rfe_type == 94 ||
++	    (rfe_type == 50 && of_machine_is_compatible("tianyi,tyfca1-2p5g"))) {
+ 		trsw = 0x6;
+ 		lnaon = 0xA;
+ 	}
+@@ -1579,7 +1580,8 @@
+ static void rtw8192xb_rfe_gpio(struct rtw89_dev *rtwdev)
+ {
+ 	u8 rfe_type = rtwdev->efuse.rfe_type;
+-	bool efem = rfe_type == 53 || rfe_type == 54 || rfe_type == 94;
++	bool efem = (rfe_type == 53 || rfe_type == 54 || rfe_type == 94) ||
++		    (rfe_type == 50 && of_machine_is_compatible("tianyi,tyfca1-2p5g"));
+ 
+ 	if (efem) {
+ 		rtw89_phy_route_rfe_gpio(rtwdev, RF_PATH_A, 11, false,

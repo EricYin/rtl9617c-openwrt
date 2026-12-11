@@ -1,0 +1,60 @@
+From: MOSS <moss@localhost>
+Subject: [PATCH] net: macvlan: implement ndo_fill_forward_path
+
+nf_flow_table_offload() resolves the hardware egress port by walking
+dev_fill_forward_path() from the route's output device.  The walk stops at
+the first device without ndo_fill_forward_path, so a flow leaving through
+a macvlan never reaches the real port underneath and stays in software
+even when that port supports offload.  A PPPoE session over
+VLAN-over-macvlan is exactly that shape.
+
+Add the callback: report DEV_PATH_ETHERNET for the macvlan and continue at
+lowerdev, so the walk carries on through the rest of the stack and
+nft_dev_path_info() ends up with the real port as indev and hw_outdev.
+
+ctx->daddr is deliberately left alone.  It carries the next-hop
+destination MAC and br_fill_forward_path() looks it up in the FDB, so
+overwriting it with the macvlan's own address would silently drop the
+offload for a bridge stacked below the macvlan.  A bridge above it runs
+before this callback and is unaffected either way.
+
+lowerdev is assigned once in macvlan_common_newlink() and held until
+macvlan_dev_free(), so a plain READ_ONCE is enough here and matches
+macvlan_dev_get_iflink().
+
+Signed-off-by: MOSS <moss@localhost>
+
+diff -ruN v2a/drivers/net/macvlan.c v2b/drivers/net/macvlan.c
+--- v2a/drivers/net/macvlan.c	2026-11-17 10:11:40.000000000 +0000
++++ v2b/drivers/net/macvlan.c	2026-12-13 05:01:33.284541211 +0000
+@@ -1172,6 +1172,22 @@
+ 	return READ_ONCE(vlan->lowerdev->ifindex);
+ }
+ 
++static int macvlan_dev_fill_forward_path(struct net_device_path_ctx *ctx,
++					 struct net_device_path *path)
++{
++	struct macvlan_dev *vlan = netdev_priv(ctx->dev);
++
++	/* macvlan does not rewrite the frame, so there is no encap entry to
++	 * describe and ctx->daddr keeps the next-hop destination MAC that
++	 * br_fill_forward_path() needs below us.
++	 */
++	path->type = DEV_PATH_ETHERNET;
++	path->dev = ctx->dev;
++	ctx->dev = READ_ONCE(vlan->lowerdev);
++
++	return 0;
++}
++
+ static const struct ethtool_ops macvlan_ethtool_ops = {
+ 	.get_link		= ethtool_op_get_link,
+ 	.get_link_ksettings	= macvlan_ethtool_get_link_ksettings,
+@@ -1204,6 +1220,7 @@
+ #endif
+ 	.ndo_get_iflink		= macvlan_dev_get_iflink,
+ 	.ndo_features_check	= passthru_features_check,
++	.ndo_fill_forward_path	= macvlan_dev_fill_forward_path,
+ 	.ndo_hwtstamp_get	= macvlan_hwtstamp_get,
+ 	.ndo_hwtstamp_set	= macvlan_hwtstamp_set,
+ };

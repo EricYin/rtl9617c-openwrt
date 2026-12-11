@@ -188,21 +188,24 @@
 &mdio {
 	status = "okay";
 	/*
-	 * The bootloader leaves the external 2.5G PHY in reset and nothing
-	 * releases it, so the RTL8221B never answers the bus scan
-	 * ("MDIO device at address 7 is missing") and port@4 ends up without a
-	 * netdev.  Pin and pulse width come from the vendor tree, where this
-	 * is gpio-reset/xgphy_device with a 30 ms duration.
+	 * This is the only board here that resets the RTL8221B from Linux, and
+	 * the PHY keeps its clause 45 register space unresponsive for ~60 ms
+	 * after the release: polling MMD 1 reg 2/3 every 500 us returns 0xffff
+	 * until 53 ms and the package id 0x001cc849 at 60 ms.  A shorter delay
+	 * makes the scan cache 0xffffffff for every MMD, so
+	 * rtl8221b_hisgmii_match_phy_device() cannot match and the generic
+	 * RTL8221B-VB-CG driver binds instead -- the SerDes patch is never
+	 * loaded, the link trains at 2.5G and no frame gets through.  200 ms
+	 * leaves ~3x margin; the 30 ms assert width is the vendor tree's.
 	 *
-	 * Do not request this line from the mdio driver as well: the bus core
-	 * already does devm_gpiod_get_optional(&bus->dev, "reset") and pulses
-	 * it before the scan, and a second request returns -EBUSY, which takes
-	 * the whole bus down.  Only the timings belong here -- the core's
-	 * default 10 us assert delay is far too short.
+	 * Only the timings belong here: the bus core already requests this
+	 * line with devm_gpiod_get_optional(&bus->dev, "reset") and pulses it
+	 * before the scan, and a second request from the driver returns
+	 * -EBUSY, which takes the whole bus down.
 	 */
 	reset-gpios = <&gpio_bank3 17 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <30000>;
-	reset-post-delay-us = <30000>;
+	reset-post-delay-us = <200000>;
 
 	/* 1G jack on switch port 0 uses the built-in GPHY at address 1 */
 	phy1: ethernet-phy@1 {

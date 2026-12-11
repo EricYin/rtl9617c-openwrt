@@ -103,6 +103,16 @@ define Device/tianyi_tyfza1_4ge_asic
 endef
 TARGET_DEVICES += tianyi_tyfza1_4ge_asic
 
+define Device/tianyi_tyfca1_2p5g
+  DEVICE_VENDOR := Tianyi
+  DEVICE_MODEL := TYFCA1
+  DEVICE_VARIANT := 2.5G
+  SUPPORTED_DEVICES += tianyi,tyfca1-2p5g
+  DEVICE_DTS := rtl9617c-tianyi-tyfca1-2p5g
+  DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES)
+endef
+TARGET_DEVICES += tianyi_tyfca1_2p5g
+
 define Device/youhua_pt1570_r10_4ge
   DEVICE_VENDOR := Youhua
   DEVICE_MODEL := PT1570-R10

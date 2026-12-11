@@ -23,6 +23,9 @@ rtl9617c_setup_interfaces()
 	tianyi,tyfza1-4ge-asic)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
 		;;
+	tianyi,tyfca1-2p5g)
+		ucidef_set_interfaces_lan_wan "lan1 lan2" "pon0"
+		;;
 	*)
 		echo "Unsupported hardware. Network interfaces not initialized"
 		;;

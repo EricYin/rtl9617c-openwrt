@@ -96,6 +96,24 @@ int rtl8221b_hisgmii_match_phy_device(struct phy_device *phydev,
 {
 	u32 id = rtl8221b_hisgmii_phy_id(phydev);
 
+	/*
+	 * The clause 45 scan only fills in a device id for the MMDs the PHY
+	 * lists in "devices in package".  The taurus MDIO engine does not
+	 * answer that register, so device_ids[] keeps the 0xffffffff
+	 * placeholder even though the PHY answers the package id registers
+	 * just fine -- and this driver then never binds, which leaves the
+	 * SerDes unconfigured and the 2.5G jack dead.  Read the id directly
+	 * in that case, the same way rtlgen_is_c45_match() already does.
+	 */
+	if (id == 0xffffffff && phydev->is_c45 && phydev->mdio.bus->read_c45) {
+		int hi = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PKGID1);
+		int lo = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PKGID2);
+
+		if (hi < 0 || lo < 0)
+			return 0;
+		id = (hi << 16) | lo;
+	}
+
 	if ((id & RTL8221B_ID_MASK) != RTL8221B_ID)
 		return 0;
 	return of_property_read_bool(phydev->mdio.dev.of_node, "realtek,hisgmii");

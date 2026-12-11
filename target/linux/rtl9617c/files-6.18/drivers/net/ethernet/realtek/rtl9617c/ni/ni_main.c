@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <linux/bitfield.h>
+#include <linux/bsearch.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -48,11 +49,149 @@
 #define RTL_NI_XGE_MAX_FRAME_LEN_MASK	GENMASK(15, 0)
 #define RTL_NI_PKT_MIN_BYTES		64U
 
+static const struct regmap_range rtl_ni_readable_ranges[] = {
+	regmap_reg_range(0x1000, 0x1064),
+	regmap_reg_range(0x1100, 0x1238),
+	regmap_reg_range(0x1300, 0x1320),
+	regmap_reg_range(0x1400, 0x1428),
+	regmap_reg_range(0x1500, 0x1584),
+	regmap_reg_range(0x1600, 0x1658),
+	regmap_reg_range(0x1700, 0x178c),
+	regmap_reg_range(0x1900, 0x190c),
+	regmap_reg_range(0x1a00, 0x1a24),
+	regmap_reg_range(0x1b00, 0x1b58),
+	regmap_reg_range(0x1c00, 0x1cbc),
+	regmap_reg_range(0x1e00, 0x1e20),
+	regmap_reg_range(0x1f00, 0x1f50),
+	regmap_reg_range(0x2000, 0x2024),
+	regmap_reg_range(0x2100, 0x21b4),
+	regmap_reg_range(0x2200, 0x22a8),
+	regmap_reg_range(0x2300, 0x2430),
+	regmap_reg_range(0x2500, 0x25f8),
+	regmap_reg_range(0x2700, 0x2750),
+	regmap_reg_range(0x2800, 0x2838),
+	regmap_reg_range(0x2900, 0x2924),
+	regmap_reg_range(0x2980, 0x2988),
+	regmap_reg_range(0x29c0, 0x29c8),
+	regmap_reg_range(0x2a00, 0x2a08),
+	regmap_reg_range(0x2a40, 0x2a48),
+	regmap_reg_range(0x2a80, 0x2a88),
+	regmap_reg_range(0x2ac0, 0x2ac8),
+	regmap_reg_range(0x2b00, 0x2b08),
+	regmap_reg_range(0x2b40, 0x2b48),
+	regmap_reg_range(0x2b80, 0x2b88),
+	regmap_reg_range(0x2bc0, 0x2bc8),
+	regmap_reg_range(0x2c00, 0x2c08),
+	regmap_reg_range(0x2c40, 0x2c48),
+	regmap_reg_range(0x2c80, 0x2c88),
+	regmap_reg_range(0x2cc0, 0x2cc8),
+	regmap_reg_range(0x2d00, 0x2eec),
+	regmap_reg_range(0x2f00, 0x2f5c),
+	regmap_reg_range(0x3000, 0x315c),
+	regmap_reg_range(0x3200, 0x3348),
+	regmap_reg_range(0x3380, 0x33cc),
+	regmap_reg_range(0x3400, 0x3444),
+	regmap_reg_range(0x3480, 0x3488),
+	regmap_reg_range(0x3500, 0x36cc),
+	regmap_reg_range(0x3700, 0x3ab0),
+	regmap_reg_range(0x3c80, 0x3c8c),
+	regmap_reg_range(0x4000, 0x415c),
+	regmap_reg_range(0x4200, 0x4348),
+	regmap_reg_range(0x4380, 0x43cc),
+	regmap_reg_range(0x4400, 0x4444),
+	regmap_reg_range(0x4480, 0x4488),
+	regmap_reg_range(0x4500, 0x46cc),
+	regmap_reg_range(0x4700, 0x4ab0),
+	regmap_reg_range(0x4c80, 0x4c8c),
+	regmap_reg_range(0x5000, 0x515c),
+	regmap_reg_range(0x5200, 0x5348),
+	regmap_reg_range(0x5380, 0x53cc),
+	regmap_reg_range(0x5400, 0x5444),
+	regmap_reg_range(0x5480, 0x5488),
+	regmap_reg_range(0x5500, 0x56cc),
+	regmap_reg_range(0x5700, 0x5ab0),
+	regmap_reg_range(0x5c80, 0x5c8c),
+	regmap_reg_range(0x6000, 0x600c),
+	regmap_reg_range(0x6100, 0x6974),
+	regmap_reg_range(0x7000, 0x72fc),
+	regmap_reg_range(0x9000, 0x91ac),
+	regmap_reg_range(0x9300, 0x9344),
+	regmap_reg_range(0x9380, 0x93b8),
+	regmap_reg_range(0x9400, 0x9420),
+	regmap_reg_range(0x9480, 0x948c),
+	regmap_reg_range(0x94c0, 0x94cc),
+	regmap_reg_range(0x9500, 0x96e8),
+	regmap_reg_range(0x9700, 0x9760),
+	regmap_reg_range(0x9800, 0x9c68),
+	regmap_reg_range(0xa000, 0xa58c),
+	regmap_reg_range(0xa5c0, 0xa630),
+	regmap_reg_range(0xa650, 0xa6c0),
+	regmap_reg_range(0xa6e0, 0xa750),
+	regmap_reg_range(0xa770, 0xa7e0),
+	regmap_reg_range(0xa800, 0xa870),
+	regmap_reg_range(0xa890, 0xa900),
+	regmap_reg_range(0xa920, 0xa948),
+	regmap_reg_range(0xa960, 0xa988),
+	regmap_reg_range(0xa9a0, 0xa9c8),
+	regmap_reg_range(0xa9e0, 0xaa08),
+	regmap_reg_range(0xaa20, 0xaa50),
+	regmap_reg_range(0xaa60, 0xaa9c),
+	regmap_reg_range(0xaf00, 0xaf2c),
+	regmap_reg_range(0xaf40, 0xaf8c),
+	regmap_reg_range(0xafa0, 0xb12c),
+	regmap_reg_range(0xb140, 0xb158),
+	regmap_reg_range(0xb160, 0xb178),
+	regmap_reg_range(0xb180, 0xb19c),
+	regmap_reg_range(0xb200, 0xb28c),
+	regmap_reg_range(0xb2a0, 0xb2ac),
+	regmap_reg_range(0xc000, 0xc58c),
+	regmap_reg_range(0xc5c0, 0xc630),
+	regmap_reg_range(0xc650, 0xc6c0),
+	regmap_reg_range(0xc6e0, 0xc750),
+	regmap_reg_range(0xc770, 0xc7e0),
+	regmap_reg_range(0xc800, 0xc870),
+	regmap_reg_range(0xc890, 0xc900),
+	regmap_reg_range(0xc920, 0xc948),
+	regmap_reg_range(0xc960, 0xc988),
+	regmap_reg_range(0xc9a0, 0xc9c8),
+	regmap_reg_range(0xc9e0, 0xca08),
+	regmap_reg_range(0xca20, 0xca50),
+	regmap_reg_range(0xca60, 0xca9c),
+	regmap_reg_range(0xcf00, 0xcf2c),
+	regmap_reg_range(0xcf40, 0xcf8c),
+	regmap_reg_range(0xcfa0, 0xd12c),
+	regmap_reg_range(0xd140, 0xd158),
+	regmap_reg_range(0xd160, 0xd178),
+	regmap_reg_range(0xd180, 0xd19c),
+	regmap_reg_range(0xd200, 0xd28c),
+	regmap_reg_range(0xd2a0, 0xd2ac),
+	regmap_reg_range(0xe000, 0xe0b4),
+	regmap_reg_range(0xf000, 0xf0b4),
+};
+
+static int rtl_ni_range_cmp(const void *key, const void *elt)
+{
+	unsigned int reg = *(const unsigned int *)key;
+	const struct regmap_range *range = elt;
+
+	if (reg < range->range_min)
+		return -1;
+	return reg > range->range_max;
+}
+
+static bool rtl_ni_readable_reg(struct device *dev, unsigned int reg)
+{
+	return bsearch(&reg, rtl_ni_readable_ranges,
+		       ARRAY_SIZE(rtl_ni_readable_ranges),
+		       sizeof(*rtl_ni_readable_ranges), rtl_ni_range_cmp);
+}
+
 static const struct regmap_config rtl_ni_regmap_config = {
 	.reg_bits = 32,
 	.val_bits = 32,
 	.reg_stride = 4,
 	.max_register = RTL_NI_MAX_REGISTER,
+	.readable_reg = rtl_ni_readable_reg,
 	.fast_io = true,
 };
 

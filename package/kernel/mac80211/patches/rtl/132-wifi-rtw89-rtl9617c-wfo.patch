@@ -255,11 +255,13 @@
  }
  
  #define R_MUEDCA_ACS_PARAM(acs) {R_AX_MUEDCA_ ## acs ## _PARAM_0, \
-@@ -854,6 +863,7 @@
+@@ -932,8 +941,9 @@
  	}
  
  	rtw89_queue_chanctx_work(rtwdev);
 +	rtw89_wfo_vif_up(rtwdev, vif);
+ 	rtw89_complete_dfs_offload_cac(rtwdev, vif, link_conf, rtwvif_link,
+ 				       true);
  
  	return 0;
  }

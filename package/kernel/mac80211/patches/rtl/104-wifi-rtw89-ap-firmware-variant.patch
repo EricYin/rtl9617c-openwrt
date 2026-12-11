@@ -248,7 +248,17 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.c
  	if (!conf) {
  		sel = chip->dflt_parms;
  		goto out;
-@@ -7627,6 +7663,10 @@ struct rtw89_dev *rtw89_alloc_ieee80211_
+@@ -7538,6 +7574,9 @@ static int rtw89_core_register_hw(struct
+ 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
+ 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SCAN_RANDOM_SN);
+ 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
++	if (rtw89_is_ap_fw(rtwdev))
++		wiphy_ext_feature_set(hw->wiphy,
++				      NL80211_EXT_FEATURE_DFS_OFFLOAD);
+ 
+ 	ret = rtw89_core_set_supported_band(rtwdev);
+ 	if (ret) {
+@@ -7627,6 +7666,10 @@ struct rtw89_dev *rtw89_alloc_ieee80211_
  	bool support_mlo;
  	bool no_chanctx;
  
@@ -259,7 +269,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.c
  	firmware = rtw89_early_fw_feature_recognize(device, chip, variant,
  						    &early_fw, &fw_format);
  
-@@ -7662,12 +7702,17 @@ struct rtw89_dev *rtw89_alloc_ieee80211_
+@@ -7662,12 +7705,17 @@ struct rtw89_dev *rtw89_alloc_ieee80211_
  		      RTW89_CHK_FW_FEATURE(NOTIFY_AP_INFO, &early_fw) &&
  		      RTW89_MLD_NON_STA_LINK_NUM == 1;
  
@@ -1474,7 +1484,101 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
 ===================================================================
 --- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/mac80211.c
 +++ backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
-@@ -1493,6 +1493,28 @@ static void rtw89_ops_channel_switch_bea
+@@ -810,6 +810,84 @@ static void rtw89_ops_bss_info_changed(s
+ 		rtw89_core_recalc_txpwr(rtwdev);
+ }
+ 
++static bool rtw89_has_other_ap_on_chanctx(struct rtw89_dev *rtwdev,
++					  struct rtw89_vif_link *cur_link)
++{
++	struct rtw89_vif *rtwvif;
++	struct rtw89_vif_link *rtwvif_link;
++	struct ieee80211_bss_conf *bss_conf;
++	unsigned int link_id;
++	bool found = false;
++
++	rcu_read_lock();
++	rtw89_for_each_rtwvif(rtwdev, rtwvif) {
++		struct ieee80211_vif *vif = rtwvif_to_vif(rtwvif);
++
++		if (vif->type != NL80211_IFTYPE_AP)
++			continue;
++
++		rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id) {
++			if (rtwvif_link == cur_link ||
++			    rtwvif_link->chanctx_idx != cur_link->chanctx_idx)
++				continue;
++
++			bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link,
++								  false);
++			if (bss_conf && bss_conf->enable_beacon) {
++				found = true;
++				break;
++			}
++		}
++		if (found)
++			break;
++	}
++	rcu_read_unlock();
++
++	return found;
++}
++
++static void rtw89_complete_dfs_offload_cac(struct rtw89_dev *rtwdev,
++					   struct ieee80211_vif *vif,
++					   struct ieee80211_bss_conf *link_conf,
++					   struct rtw89_vif_link *rtwvif_link,
++					   bool on_start_ap)
++{
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
++	struct ieee80211_chanctx_conf *ctx;
++	struct cfg80211_chan_def chandef;
++	struct wireless_dev *wdev;
++	unsigned int link_id = link_conf->link_id;
++
++	if (!rtw89_is_ap_fw(rtwdev) || vif->type != NL80211_IFTYPE_AP ||
++	    test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags))
++		return;
++
++	rcu_read_lock();
++	ctx = rcu_dereference(link_conf->chanctx_conf);
++	if (!ctx || !ctx->radar_enabled) {
++		rcu_read_unlock();
++		return;
++	}
++	chandef = ctx->def;
++	rcu_read_unlock();
++
++	if (!cfg80211_chandef_dfs_usable(wiphy, &chandef) &&
++	    (!on_start_ap ||
++	     rtw89_has_other_ap_on_chanctx(rtwdev, rtwvif_link)))
++		return;
++
++	wdev = ieee80211_vif_to_wdev(vif);
++	if (!wdev || !wdev->netdev || link_id >= ARRAY_SIZE(wdev->links))
++		return;
++
++	wdev->links[link_id].cac_start_time = jiffies;
++	wdev->links[link_id].cac_time_ms = 0;
++	cfg80211_cac_event(wdev->netdev, &chandef,
++			   NL80211_RADAR_CAC_STARTED, GFP_KERNEL, link_id);
++	cfg80211_cac_event(wdev->netdev, &chandef,
++			   NL80211_RADAR_CAC_FINISHED, GFP_KERNEL, link_id);
++}
++
+ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_bss_conf *link_conf)
+@@ -852,6 +930,8 @@ static int rtw89_ops_start_ap(struct iee
+ 	}
+ 
+ 	rtw89_queue_chanctx_work(rtwdev);
++	rtw89_complete_dfs_offload_cac(rtwdev, vif, link_conf, rtwvif_link,
++				       true);
+ 
+ 	return 0;
+ }
+@@ -1493,6 +1573,30 @@ static void rtw89_ops_channel_switch_bea
  	wiphy_delayed_work_queue(hw->wiphy, &rtwvif_link->csa_beacon_work, 0);
  }
  
@@ -1496,6 +1600,8 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
 +	}
 +
 +	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
++	rtw89_complete_dfs_offload_cac(rtwdev, vif, link_conf, rtwvif_link,
++				       false);
 +
 +	return 0;
 +}
@@ -1503,7 +1609,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
  static int rtw89_ops_remain_on_channel(struct ieee80211_hw *hw,
  				       struct ieee80211_vif *vif,
  				       struct ieee80211_channel *chan,
-@@ -2111,6 +2133,7 @@ const struct ieee80211_ops rtw89_ops = {
+@@ -2111,6 +2215,7 @@ const struct ieee80211_ops rtw89_ops = {
  	.unassign_vif_chanctx	= rtw89_ops_unassign_vif_chanctx,
  	.switch_vif_chanctx	= rtw89_ops_switch_vif_chanctx,
  	.channel_switch_beacon	= rtw89_ops_channel_switch_beacon,

@@ -60,15 +60,6 @@
 		compatible = "operating-points-v2";
 		opp-shared;
 
-		/*
-		 * Keep OPP steps within the prediv=5 (5 MHz PFD, 1000..1200 MHz
-		 * VCO) CPLL envelope without high-VCO prediv=3 (1400..1800 MHz)
-		 * PLL swings:
-		 *  - 400/600/1200 MHz share CPLL=1200 MHz (div_cortex 3/2/1)
-		 *  - 500/1000 MHz share CPLL=1000 MHz (div_cortex 2/1)
-		 * Both groups scale with zero CPLL reset; 1100/1150 MHz allow
-		 * silicon-margin testing.
-		 */
 		opp-400000000 {
 			opp-hz = /bits/ 64 <400000000>;
 			clock-latency-ns = <20000000>;
@@ -81,8 +72,20 @@
 			opp-hz = /bits/ 64 <600000000>;
 			clock-latency-ns = <20000000>;
 		};
+		opp-700000000 {
+			opp-hz = /bits/ 64 <700000000>;
+			clock-latency-ns = <20000000>;
+		};
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+			clock-latency-ns = <20000000>;
+		};
 		opp-1000000000 {
 			opp-hz = /bits/ 64 <1000000000>;
+			clock-latency-ns = <20000000>;
+		};
+		opp-1050000000 {
+			opp-hz = /bits/ 64 <1050000000>;
 			clock-latency-ns = <20000000>;
 		};
 		opp-1100000000 {

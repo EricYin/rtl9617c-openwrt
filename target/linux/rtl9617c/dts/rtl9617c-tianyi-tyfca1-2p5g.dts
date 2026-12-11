@@ -494,3 +494,37 @@
 	delay-reset = <134>;
 	status = "okay";
 };
+
+/*
+ * Board-specific CPU OPP table for RTL9607DM/TYFCA1.
+ *
+ * The stock firmware on this board exposes 400/500/600/625/700/800/900/1000
+ * MHz.  The shared rtk-taurus.dtsi table is missing 625 and 900 MHz, so add
+ * those two here; everything else comes from the shared table.
+ *
+ * clk-taurus.c derives the CPLL VCO as refclk(25 MHz) * divn / prediv and the
+ * core clock as VCO / div, so these two OPPs are:
+ *   625 MHz = divn 250, prediv 5 (VCO 1250 MHz), div 2
+ *   900 MHz = divn 216, prediv 3 (VCO 1800 MHz), div 2
+ *
+ * 1100/1150/1200 MHz are removed for this board only.  Re-tested on top of
+ * "clk/dts: harden CPLL/PE clock isolation and add 700/800/1050 MHz OPPs":
+ * 1050 MHz is fine, 1100 MHz still raises "Watchdog detected hard LOCKUP" on
+ * a secondary core and 1150 MHz panics in sched_balance_update_blocked_averages(),
+ * so the CPLL sequencing fix does not make the high-VCO steps usable on this
+ * part.  Other Taurus boards keep the upstream OPP list unchanged.
+ */
+&cpu_opp {
+	/delete-node/ opp-1100000000;
+	/delete-node/ opp-1150000000;
+	/delete-node/ opp-1200000000;
+
+	opp-625000000 {
+		opp-hz = /bits/ 64 <625000000>;
+		clock-latency-ns = <20000000>;
+	};
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+		clock-latency-ns = <20000000>;
+	};
+};

@@ -24,6 +24,7 @@ Native Linux 6.18 OpenWrt / ImmortalWrt target support for the Realtek RTL9617C 
   - On-die thermal monitoring (`cpu-thermal` with `120 °C` critical protection; passive CPU frequency throttling intentionally omitted because the SoC core rail is fixed at 0.92 V), and `no-map;` isolation on `tz@ffc0000` TrustZone memory.
 - **Thin Patch Queue (`patches-6.18/`)**: Minimal integration hooks (DT/Kconfig wiring, flowtable L2TP/PPTP offload, crypto/SPI-NAND glue) keeping kernel rebases lightweight.
 - **Modular Package Feed (`rtl9617c-packages`)**: Companion userspace daemons, out-of-tree kmods (`rtl9617c-pe`, `rtl9617c-wfo`, `rtl9617c-fxs`, `rtl9617c-dpi`, `openwrt-fttr`), and LuCI apps live in [crysister/rtl9617c-packages](https://github.com/crysister/rtl9617c-packages).
+- **Optional Community Add-ons Feed (`rtl9617c_toys`)**: Lightweight, opt-in LuCI widgets and overview enhancements (e.g. `luci-app-rtl9617c-status-temp`, zero `feeds/luci` patches) live in [crysister/rtl9617c-toys](https://github.com/crysister/rtl9617c-toys).
 
 ## Build Prerequisites
 
@@ -38,13 +39,11 @@ In addition to standard OpenWrt / ImmortalWrt build dependencies:
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 
-# Optional: add SoC temperature to LuCI Status -> Overview
-./feeds/rtl9617c/apply-luci-patches.sh
-
 make menuconfig
 # Target System: Realtek RTL9617C (Taurus)
 # Target Profile: select your exact board variant
-# Select desired LuCI apps (luci-app-rtl9617c-pon, -pe, -qos-v2, -fxs, luci-app-fttr, etc.)
+# Select desired LuCI apps (luci-app-rtl9617c-pon, -pe, -qos-v2, -iptv-v2, -fxs, luci-app-fttr, etc.)
+# Optional toys (unselected by default): LuCI -> Applications -> luci-app-rtl9617c-status-temp, etc.
 
 make -j$(nproc)
 ```

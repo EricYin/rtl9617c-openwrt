@@ -11,6 +11,7 @@ platform_check_image() {
 	youhua,pt1500-h10-2p5g|\
 	youhua,pt1500-h01-2p5g|\
 	youhua,pt1570-h10-cu-2p5g|\
+	youhua,pt1570-h10-ct-2p5g|\
 	youhua,pt1570-r10-4ge|\
 	tianyi,tyfza1-2p5g|\
 	tianyi,tyfza1-4ge|\
@@ -33,6 +34,7 @@ platform_do_upgrade() {
 	youhua,pt1500-h10-2p5g|\
 	youhua,pt1500-h01-2p5g|\
 	youhua,pt1570-h10-cu-2p5g|\
+	youhua,pt1570-h10-ct-2p5g|\
 	youhua,pt1570-r10-4ge|\
 	tianyi,tyfza1-2p5g|\
 	tianyi,tyfza1-4ge|\

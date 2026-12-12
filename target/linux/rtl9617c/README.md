@@ -8,7 +8,8 @@ Native Linux 6.18 OpenWrt / ImmortalWrt target support for the Realtek RTL9617C 
 | --- | --- | --- | --- | --- |
 | `youhua_pt1500_h10_2p5g` | Youhua PT1500-H10 2.5G | 1× 2.5G + 3× GE, 10G PON | — | Native ARM64 FXS (Le964x) |
 | `youhua_pt1500_h01_2p5g` | Youhua PT1500-H01 2.5G | 1× 2.5G + 3× GE, 10G PON | — | — |
-| `youhua_pt1570_h10_cu_2p5g` | Youhua PT1570-H10-CU 2.5G | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | — |
+| `youhua_pt1570_h10_cu_2p5g` | Youhua PT1570-H10-CU 2.5G | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | Native ARM64 FXS (Le964x) |
+| `youhua_pt1570_h10_ct_2p5g` | Youhua PT1570-H10-CT 2.5G | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | Native ARM64 FXS (Le964x) |
 | `youhua_pt1570_r10_4ge` | Youhua PT1570-R10 4GE | 4× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | — |
 | `tianyi_tyfza1_2p5g` | Tianyi TYFZA1 2.5G | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | PEF31001 FXS + Pango 2.5G FTTR FPGA |
 | `tianyi_tyfza1_2p5g_asic` | Tianyi TYFZA1 2.5G ASIC | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | PEF31001 FXS + UMM1001M FTTR ASIC |

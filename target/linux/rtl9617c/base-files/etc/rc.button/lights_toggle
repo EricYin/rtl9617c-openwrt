@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Toggle panel LEDs stealth mode on boards with a physical LED button (e.g. TYFZA1).
+# Toggle panel LEDs stealth mode on boards with a physical LED button (e.g. TYFZA1, PT1570).
 
 [ "$ACTION" = "released" ] || exit 0
 
@@ -11,6 +11,31 @@ uptime_cs() {
 	cs="${up#*.}"
 	cs="${cs#0}"
 	echo $(( sec * 100 + ${cs:-0} ))
+}
+
+restore_phy_leds() {
+	local led dev phy_path net
+	for led in /sys/class/leds/*.mdio:*; do
+		[ -d "$led" ] || continue
+		[ -w "$led/trigger" ] || continue
+		grep -qw netdev "$led/trigger" 2>/dev/null || continue
+		printf 'netdev\n' > "$led/trigger" 2>/dev/null || continue
+		dev="$(cat "$led/device_name" 2>/dev/null || true)"
+		if [ -z "$dev" ] && [ -L "$led/device" ]; then
+			phy_path="$(readlink -f "$led/device" 2>/dev/null || true)"
+			for net in /sys/class/net/*; do
+				[ -L "$net/phydev" ] || continue
+				if [ "$(readlink -f "$net/phydev" 2>/dev/null || true)" = "$phy_path" ]; then
+					dev="$(basename "$net")"
+					printf '%s\n' "$dev" > "$led/device_name" 2>/dev/null || true
+					break
+				fi
+			done
+		fi
+		[ -w "$led/link" ] && printf '1\n' > "$led/link" 2>/dev/null || true
+		[ -w "$led/rx" ] && printf '1\n' > "$led/rx" 2>/dev/null || true
+		[ -w "$led/tx" ] && printf '1\n' > "$led/tx" 2>/dev/null || true
+	done
 }
 
 TS_FILE="/var/run/rtl9617c_lights_toggle.ts"
@@ -50,6 +75,7 @@ if [ -f "$STATE_FILE" ]; then
 				printf 'usbport\n' > "/sys/class/leds/$uled/trigger" 2>/dev/null || true
 		done
 	fi
+	restore_phy_leds
 	[ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1 || true
 	[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds start >/dev/null 2>&1 || true
 	logger -t button "LED stealth mode disabled (panel LEDs restored)"

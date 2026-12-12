@@ -3688,7 +3688,28 @@ static int te_hostpol_cmd_mib(struct rtl_te_flow *te, char **tok,
 	u64 rx = 0, tx = 0;
 	int ret;
 
-	if (ntok != 1 || te_parse_u32(tok[0], &entry))
+	if (ntok != 1)
+		return -EINVAL;
+
+	if (!strcmp(tok[0], "all")) {
+		unsigned int i;
+
+		for (i = 0; i < RTL_TE_HOSTPOL_ENTRIES; i++) {
+			spin_lock_irqsave(&te->lock, flags);
+			if (!te->hostpol[i].used) {
+				spin_unlock_irqrestore(&te->lock, flags);
+				continue;
+			}
+			ret = te_hostpol_mib_sample_locked(te, (u8)i, &rx, &tx,
+							   NULL);
+			spin_unlock_irqrestore(&te->lock, flags);
+			if (ret && ret != -ENOENT)
+				return ret;
+		}
+		return 0;
+	}
+
+	if (te_parse_u32(tok[0], &entry))
 		return -EINVAL;
 	if (entry >= RTL_TE_HOSTPOL_ENTRIES)
 		return -EINVAL;
@@ -3703,19 +3724,19 @@ static int te_hostpol_cmd_mib(struct rtl_te_flow *te, char **tok,
 	if (ret)
 		return ret;
 
-	dev_info(te->dev,
-		 "hostpol[%u] raw ingress bytes=%llu/%llu pkt=%llu/%llu | egress bytes=%llu/%llu pkt=%llu/%llu\n",
-		 entry,
-		 raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[4],
-		 raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[5],
-		 raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[0],
-		 raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[1],
-		 raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[4],
-		 raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[5],
-		 raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[0],
-		 raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[1]);
-	dev_info(te->dev, "hostpol[%u] accumulated rx=%llu tx=%llu\n",
-		 entry, rx, tx);
+	dev_dbg(te->dev,
+		"hostpol[%u] raw ingress bytes=%llu/%llu pkt=%llu/%llu | egress bytes=%llu/%llu pkt=%llu/%llu\n",
+		entry,
+		raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[4],
+		raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[5],
+		raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[0],
+		raw[RTL_TE_HOSTPOL_DIR_INGRESS].cnt[1],
+		raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[4],
+		raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[5],
+		raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[0],
+		raw[RTL_TE_HOSTPOL_DIR_EGRESS].cnt[1]);
+	dev_dbg(te->dev, "hostpol[%u] accumulated rx=%llu tx=%llu\n",
+		entry, rx, tx);
 	return 0;
 }
 

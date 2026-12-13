@@ -4022,7 +4022,8 @@ static int rtl_fe_flows_show(struct seq_file *s, void *unused)
 			seq_printf(s, " dual=%u", flow->dual_index);
 		if (flow->deep_queue)
 			seq_puts(s, " deepq=1");
-		seq_putc(s, '\n');
+		seq_printf(s, " hsrc=%pM dst=%pM\n",
+			   flow->hostpol_source, flow->destination);
 	}
 	mutex_unlock(&fe->lock);
 	return 0;

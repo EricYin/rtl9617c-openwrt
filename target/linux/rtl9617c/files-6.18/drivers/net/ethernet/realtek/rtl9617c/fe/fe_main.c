@@ -1031,6 +1031,8 @@ static bool rtl_fe_tx_acct_poll_slot(struct rtl_fe *fe, unsigned int index,
 	pkt_delta = packets - intf->tx_packets_prev;
 	intf->tx_bytes_prev = bytes;
 	intf->tx_packets_prev = packets;
+	if ((byte_delta >> 63) || (pkt_delta >> 31))
+		return false;
 	if (!pkt_delta && !byte_delta)
 		return false;
 	intf->total_bytes += byte_delta;
@@ -1059,6 +1061,8 @@ static bool rtl_fe_rx_acct_poll_slot(struct rtl_fe *fe, unsigned int index,
 	pkt_delta = packets - rx->rx_packets_prev;
 	rx->rx_bytes_prev = bytes;
 	rx->rx_packets_prev = packets;
+	if ((byte_delta >> 63) || (pkt_delta >> 31))
+		return false;
 	if (!pkt_delta && !byte_delta)
 		return false;
 	rx->total_bytes += byte_delta;

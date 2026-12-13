@@ -276,17 +276,6 @@
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_5g>;
 		nvmem-cell-names = "wifi-calibration";
-
-		leds {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			led@8 {
-				reg = <8>;
-				label = "LED_WLAN_5G";
-				active-low;
-			};
-		};
 	};
 };
 
@@ -347,17 +336,6 @@
 		realtek,rfe-type = <50>;
 		nvmem-cells = <&wifi_cal_2g>;
 		nvmem-cell-names = "wifi-calibration";
-
-		leds {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			led@8 {
-				reg = <8>;
-				label = "LED_WLAN_2G";
-				active-low;
-			};
-		};
 	};
 };
 

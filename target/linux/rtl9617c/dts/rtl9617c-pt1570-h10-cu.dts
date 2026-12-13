@@ -43,3 +43,29 @@
 		#trigger-source-cells = <0>;
 	};
 };
+
+&wifi5g {
+	leds {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@8 {
+			reg = <8>;
+			label = "LED_WLAN_5G";
+			active-low;
+		};
+	};
+};
+
+&wifi2g {
+	leds {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@8 {
+			reg = <8>;
+			label = "LED_WLAN_2G";
+			active-low;
+		};
+	};
+};

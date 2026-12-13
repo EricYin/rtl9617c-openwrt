@@ -664,6 +664,31 @@ int rtl_fe_age_read(struct rtl_fe *fe, unsigned int index, unsigned int *age)
 	return 0;
 }
 
+int rtl_fe_age_row_read(struct rtl_fe *fe, unsigned int row,
+			u32 words[RTL_FE_AGE_ROW_WORDS])
+{
+	unsigned int i;
+	int ret;
+
+	ret = rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS | row);
+	if (ret)
+		return ret;
+	for (i = 0; i < RTL_FE_AGE_ROW_WORDS; i++)
+		words[i] = rtl_fe_read(fe, RTL_FE_AGE_DATA - i * 4);
+	return 0;
+}
+
+int rtl_fe_age_row_write(struct rtl_fe *fe, unsigned int row,
+			 const u32 words[RTL_FE_AGE_ROW_WORDS])
+{
+	unsigned int i;
+
+	for (i = 0; i < RTL_FE_AGE_ROW_WORDS; i++)
+		rtl_fe_write(fe, RTL_FE_AGE_DATA - i * 4, words[i]);
+	return rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS |
+			       RTL_NI_INDIRECT_WRITE | row);
+}
+
 int rtl_fe_cache_command(struct rtl_fe *fe, unsigned int index, u16 crc16,
 			 unsigned int command)
 {

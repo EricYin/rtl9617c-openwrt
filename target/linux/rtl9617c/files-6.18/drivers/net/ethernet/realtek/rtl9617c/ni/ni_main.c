@@ -949,6 +949,10 @@ static int rtl_ni_probe(struct platform_device *pdev)
 	atomic_long_set(&ni->rx_zerocopy_pkts, 0);
 	atomic_long_set(&ni->rx_copybreak_pkts, 0);
 	atomic_long_set(&ni->rx_alloc_fallback, 0);
+	atomic_long_set(&ni->rx_drop_alloc, 0);
+	atomic_long_set(&ni->rx_drop_wifi, 0);
+	atomic_long_set(&ni->rx_drop_source, 0);
+	atomic_long_set(&ni->rx_drop_lan, 0);
 	atomic_long_set(&ni->tx_sg_pkts, 0);
 	atomic_long_set(&ni->tx_tso_pkts, 0);
 	atomic_long_set(&ni->tx_bounce_pkts, 0);

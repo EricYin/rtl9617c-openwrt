@@ -28,13 +28,41 @@ irq_cpu=$((ncpus - 1))
 irq_mask=$((1 << irq_cpu))
 irq_hex=$(printf '%x' "$irq_mask")
 comp_hex=$(printf '%x' $((all_mask & ~irq_mask)))
+cpu0_comp_hex=$(printf '%x' $((all_mask & ~1)))
 
 steering_flows="$(uci -q get 'network.@globals[0].steering_flows' 2>/dev/null || true)"
 case "$steering_flows" in
 	''|*[!0-9]*) steering_flows=32768 ;;
 esac
 
+# L3FE hardware RSS only distributes packets that traverse L3FE (when hardware
+# flow offload is enabled and rx_rss=1). When hardware offload is disabled,
+# LAN ports bypass L2FE directly to CPU0 (rx0), so software RPS must steer
+# softirqs off CPU0 even though 4 RX IRQs exist.
+hw_rss_active=0
 if [ "$rx_irq_count" -ge 2 ]; then
+	rss_param="$(cat /sys/module/rtl9617c_ni/parameters/rx_rss 2>/dev/null || echo Y)"
+	case "$rss_param" in
+		0|N|n) rss_enabled=0 ;;
+		*) rss_enabled=1 ;;
+	esac
+	if [ "$rss_enabled" -eq 1 ]; then
+		fe_sw_offload="$(uci -q get 'firewall.@defaults[0].flow_offloading' 2>/dev/null || true)"
+		fe_hw_offload="$(uci -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null || true)"
+		if [ "$fe_sw_offload" = "1" ] && [ "$fe_hw_offload" = "1" ]; then
+			hw_rss_active=1
+		else
+			for st in /sys/kernel/debug/*ethernet*/state; do
+				if [ -r "$st" ] && grep -q 'enabled=1' "$st" 2>/dev/null; then
+					hw_rss_active=1
+					break
+				fi
+			done
+		fi
+	fi
+fi
+
+if [ "$hw_rss_active" -eq 1 ]; then
 	# Multi-queue hardware RSS: the driver already pins rx0..rxN 1:1 across
 	# CPUs and hashes flows in L3FE. Avoid software RPS in default mode so
 	# packets do not bounce across CPUs via IPI, while keeping global RFS
@@ -54,6 +82,26 @@ if [ "$rx_irq_count" -ge 2 ]; then
 			rps_hex="0"
 			rfs_global="$steering_flows"
 			rfs_queue=0
+			;;
+	esac
+elif [ "$rx_irq_count" -ge 2 ]; then
+	# 4-queue driver without active L3FE hardware RSS: traffic enters rx0
+	# on CPU0, so steer software RPS across the remaining CPUs (CPU1..N-1).
+	case "$1" in
+		0)
+			rps_hex="0"
+			rfs_global=0
+			rfs_queue=0
+			;;
+		2)
+			rps_hex="$all_hex"
+			rfs_global="$steering_flows"
+			rfs_queue=4096
+			;;
+		""|1|*)
+			rps_hex="$cpu0_comp_hex"
+			rfs_global="$steering_flows"
+			rfs_queue=4096
 			;;
 	esac
 else

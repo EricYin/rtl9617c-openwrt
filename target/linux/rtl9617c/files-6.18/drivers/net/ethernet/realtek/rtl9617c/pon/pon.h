@@ -196,6 +196,7 @@ struct rtl9617c_pon {
 	u8 epon_sla[8][88], epon_sla_length[8];
 	bool pdc_configured;
 	int pdc_error;
+	unsigned long pdc_retry_at;
 	bool puc_configured;
 	int puc_error;
 	bool puc_agr_en;

@@ -1104,12 +1104,12 @@ static void rtl_fe_rx_acct_get(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 		return;
 
 	rx = &fe->rx_acct[free_idx];
+	if (rtl_fe_rx_counter_read(fe, free_idx, words))
+		return;
 	memset(rx, 0, sizeof(*rx));
 	rx->chain = *chain;
-	if (!rtl_fe_rx_counter_read(fe, free_idx, words)) {
-		rx->rx_bytes_prev = ((u64)words[1] << 32) | words[0];
-		rx->rx_packets_prev = words[2] + words[3];
-	}
+	rx->rx_bytes_prev = ((u64)words[1] << 32) | words[0];
+	rx->rx_packets_prev = words[2] + words[3];
 	rx->users = 1;
 	flow->rx_acct_idx = free_idx;
 	flow->rx_acct_owned = true;
@@ -1197,12 +1197,11 @@ static int rtl_fe_interface_bind_slot(struct rtl_fe *fe,
 		intf->acct = *want;
 		intf->total_bytes = 0;
 		intf->total_packets = 0;
-		intf->tx_bytes_prev = 0;
-		intf->tx_packets_prev = 0;
-		if (!rtl_fe_counter_read(fe, index, words)) {
-			intf->tx_bytes_prev = ((u64)words[1] << 32) | words[0];
-			intf->tx_packets_prev = words[2] + words[3];
-		}
+		ret = rtl_fe_counter_read(fe, index, words);
+		if (ret)
+			return ret;
+		intf->tx_bytes_prev = ((u64)words[1] << 32) | words[0];
+		intf->tx_packets_prev = words[2] + words[3];
 		__set_bit(index, fe->counters);
 	}
 

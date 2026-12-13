@@ -6,7 +6,9 @@
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
+#include <linux/if_macvlan.h>
 #include <linux/if_vlan.h>
+#include <linux/inetdevice.h>
 #include <linux/io.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -21,6 +23,7 @@
 #include <linux/unaligned.h>
 #include <linux/u64_stats_sync.h>
 #include <linux/uaccess.h>
+#include <net/addrconf.h>
 #include <net/arp.h>
 #include <net/cfg80211.h>
 #include <net/flow_offload.h>
@@ -675,20 +678,103 @@ rtl_fe_acct_find_pppoe_rcu(struct net_device *lower, u16 sid)
 	return NULL;
 }
 
-static void rtl_fe_acct_resolve(struct net_device *base_dev,
-				const struct rtl_fe_vlan *vlans, u8 vlan_count,
-				u16 pppoe_sid, bool is_tx,
-				struct rtl_fe_acct_chain *chain)
+static bool rtl_fe_neigh_mac(struct net_device *dev, enum rtl_fe_rule_kind kind,
+			     const u32 src[4], u8 mac[ETH_ALEN]);
+
+static bool rtl_fe_dev_has_ip_rcu(const struct net_device *dev,
+				  enum rtl_fe_rule_kind kind,
+				  const u32 addr[4])
 {
-	struct net_device *cur = base_dev;
-	u8 i, matched_vlans = 0;
+	if (!dev)
+		return false;
 
-	memset(chain, 0, sizeof(*chain));
-	if (!base_dev)
-		return;
+	if (kind == RTL_FE_RULE_IPV4) {
+		const struct in_device *in_dev = __in_dev_get_rcu(dev);
+		const struct in_ifaddr *ifa;
+		__be32 ip = htonl(addr[3]);
 
-	rcu_read_lock();
-	for (i = 0; i < vlan_count && i < 2; i++) {
+		if (!in_dev)
+			return false;
+		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+			if (ifa->ifa_local == ip)
+				return true;
+		}
+		return false;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (kind == RTL_FE_RULE_IPV6) {
+		struct in6_addr ip6;
+		unsigned int i;
+
+		for (i = 0; i < 4; i++)
+			ip6.s6_addr32[i] = htonl(addr[i]);
+		return ipv6_chk_addr(dev_net(dev), &ip6, dev, 1);
+	}
+#endif
+	return false;
+}
+
+static bool rtl_fe_dev_has_any_ip_rcu(const struct net_device *dev,
+				      enum rtl_fe_rule_kind kind)
+{
+	if (!dev)
+		return false;
+
+	if (kind == RTL_FE_RULE_IPV4) {
+		const struct in_device *in_dev = __in_dev_get_rcu(dev);
+
+		return in_dev && rcu_access_pointer(in_dev->ifa_list);
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (kind == RTL_FE_RULE_IPV6) {
+		struct inet6_dev *in6_dev = __in6_dev_get(dev);
+		const struct inet6_ifaddr *ifp;
+		bool found = false;
+
+		if (!in6_dev)
+			return false;
+		read_lock_bh(&in6_dev->lock);
+		list_for_each_entry(ifp, &in6_dev->addr_list, if_list) {
+			if (!(ipv6_addr_type(&ifp->addr) & IPV6_ADDR_LINKLOCAL)) {
+				found = true;
+				break;
+			}
+		}
+		read_unlock_bh(&in6_dev->lock);
+		return found;
+	}
+#endif
+	return false;
+}
+
+static struct net_device *
+rtl_fe_acct_vlan_top_rcu(struct net_device *base,
+			 const struct rtl_fe_vlan *vlans,
+			 u8 start, u8 vlan_count)
+{
+	struct net_device *cur = base;
+	u8 i;
+
+	for (i = start; i < vlan_count && i < 2; i++) {
+		__be16 proto = vlans[i].tpid == 2 ? htons(ETH_P_8021AD) :
+						    htons(ETH_P_8021Q);
+
+		cur = __vlan_find_dev_deep_rcu(cur, proto, vlans[i].vid);
+		if (!cur)
+			return NULL;
+	}
+	return cur;
+}
+
+static u8 rtl_fe_acct_push_vlans_rcu(struct net_device **curp,
+				     const struct rtl_fe_vlan *vlans,
+				     u8 start, u8 vlan_count, bool is_tx,
+				     struct rtl_fe_acct_chain *chain)
+{
+	struct net_device *cur = *curp;
+	u8 i, matched = start;
+
+	for (i = start; i < vlan_count && i < 2; i++) {
 		__be16 proto = vlans[i].tpid == 2 ? htons(ETH_P_8021AD) :
 						    htons(ETH_P_8021Q);
 		struct net_device *vdev;
@@ -701,8 +787,114 @@ static void rtl_fe_acct_resolve(struct net_device *base_dev,
 			       (u8)(ETH_HLEN + VLAN_HLEN * (i + 1));
 		rtl_fe_acct_push(chain, vdev->ifindex, trim);
 		cur = vdev;
-		matched_vlans++;
+		matched++;
 	}
+
+	*curp = cur;
+	return matched;
+}
+
+static struct net_device *
+rtl_fe_acct_find_macvlan_rcu(struct net_device *base,
+			     const struct rtl_fe_vlan *vlans,
+			     u8 matched_vlans, u8 vlan_count, u16 pppoe_sid,
+			     bool is_tx, const struct rtl_fe_rule *data)
+{
+	struct net_device *mv, *base_ppp = NULL, *fallback = NULL;
+	struct list_head *iter;
+	unsigned int candidates = 0;
+	u8 tmp_mac[ETH_ALEN];
+
+	if (!data)
+		return NULL;
+
+	if (!is_tx && matched_vlans == vlan_count) {
+		if (pppoe_sid) {
+			base_ppp = rtl_fe_acct_find_pppoe_rcu(base, pppoe_sid);
+			if (base_ppp &&
+			    rtl_fe_dev_has_ip_rcu(base_ppp, data->kind,
+						  data->key.destination))
+				return NULL;
+		} else if (rtl_fe_dev_has_ip_rcu(base, data->kind,
+						 data->key.destination) ||
+			   rtl_fe_neigh_mac(base, data->kind,
+					    data->key.source, tmp_mac)) {
+			return NULL;
+		}
+	}
+
+	netdev_for_each_upper_dev_rcu(base, mv, iter) {
+		struct net_device *top;
+
+		if (!netif_is_macvlan(mv) || !netif_running(mv) ||
+		    !net_eq(dev_net(mv), dev_net(base)))
+			continue;
+
+		top = rtl_fe_acct_vlan_top_rcu(mv, vlans, matched_vlans,
+					       vlan_count);
+		if (!top)
+			continue;
+
+		if (is_tx) {
+			if (!ether_addr_equal(top->dev_addr, data->source) &&
+			    !ether_addr_equal(mv->dev_addr, data->source))
+				continue;
+			if (pppoe_sid &&
+			    !rtl_fe_acct_find_pppoe_rcu(top, pppoe_sid))
+				continue;
+			return mv;
+		}
+
+		if (pppoe_sid) {
+			struct net_device *ppp;
+
+			ppp = rtl_fe_acct_find_pppoe_rcu(top, pppoe_sid);
+			if (!ppp)
+				continue;
+			if (rtl_fe_dev_has_ip_rcu(ppp, data->kind,
+						  data->key.destination))
+				return mv;
+			if (!fallback)
+				fallback = mv;
+			continue;
+		}
+
+		if (rtl_fe_dev_has_ip_rcu(top, data->kind,
+					  data->key.destination) ||
+		    rtl_fe_neigh_mac(top, data->kind,
+				     data->key.source, tmp_mac))
+			return mv;
+
+		fallback = mv;
+		candidates++;
+	}
+
+	if (pppoe_sid)
+		return base_ppp ? NULL : fallback;
+	if (candidates == 1 &&
+	    (matched_vlans < vlan_count ||
+	     !rtl_fe_dev_has_any_ip_rcu(base, data->kind)))
+		return fallback;
+
+	return NULL;
+}
+
+static void rtl_fe_acct_resolve(struct net_device *base_dev,
+				const struct rtl_fe_vlan *vlans, u8 vlan_count,
+				u16 pppoe_sid, bool is_tx,
+				const struct rtl_fe_rule *data,
+				struct rtl_fe_acct_chain *chain)
+{
+	struct net_device *cur = base_dev;
+	u8 matched_vlans = 0;
+
+	memset(chain, 0, sizeof(*chain));
+	if (!base_dev)
+		return;
+
+	rcu_read_lock();
+	matched_vlans = rtl_fe_acct_push_vlans_rcu(&cur, vlans, matched_vlans,
+						   vlan_count, is_tx, chain);
 
 	if (netif_is_bridge_port(cur)) {
 		struct net_device *br = netdev_master_upper_dev_get_rcu(cur);
@@ -713,22 +905,28 @@ static void rtl_fe_acct_resolve(struct net_device *base_dev,
 
 			rtl_fe_acct_push(chain, br->ifindex, trim);
 			cur = br;
-			for (i = matched_vlans; i < vlan_count && i < 2; i++) {
-				__be16 proto = vlans[i].tpid == 2 ?
-					       htons(ETH_P_8021AD) :
-					       htons(ETH_P_8021Q);
-				struct net_device *vdev;
-				u8 vtrim;
+			matched_vlans = rtl_fe_acct_push_vlans_rcu(&cur, vlans,
+								   matched_vlans,
+								   vlan_count,
+								   is_tx, chain);
+		}
+	}
 
-				vdev = __vlan_find_dev_deep_rcu(cur, proto,
-								vlans[i].vid);
-				if (!vdev)
-					break;
-				vtrim = is_tx ? (u8)(VLAN_HLEN * (i + 1)) :
-						(u8)(ETH_HLEN + VLAN_HLEN * (i + 1));
-				rtl_fe_acct_push(chain, vdev->ifindex, vtrim);
-				cur = vdev;
-			}
+	if (netif_is_macvlan_port(cur)) {
+		struct net_device *mv;
+
+		mv = rtl_fe_acct_find_macvlan_rcu(cur, vlans, matched_vlans,
+						  vlan_count, pppoe_sid, is_tx,
+						  data);
+		if (mv) {
+			u8 trim = (u8)(VLAN_HLEN * matched_vlans);
+
+			rtl_fe_acct_push(chain, mv->ifindex, trim);
+			cur = mv;
+			matched_vlans = rtl_fe_acct_push_vlans_rcu(&cur, vlans,
+								   matched_vlans,
+								   vlan_count,
+								   is_tx, chain);
 		}
 	}
 
@@ -751,9 +949,11 @@ static void rtl_fe_acct_credit_dev(struct net_device *dev, u64 pkts, u64 bytes,
 	u64 overhead = pkts * trim;
 	u64 adj = bytes > overhead ? bytes - overhead : bytes;
 
-	if (is_vlan_dev(dev)) {
+	if (is_vlan_dev(dev) || netif_is_macvlan(dev)) {
 		struct vlan_pcpu_stats __percpu *pcpu =
-			vlan_dev_priv(dev)->vlan_pcpu_stats;
+			is_vlan_dev(dev) ?
+			vlan_dev_priv(dev)->vlan_pcpu_stats :
+			((struct macvlan_dev *)netdev_priv(dev))->pcpu_stats;
 		struct vlan_pcpu_stats *stats;
 
 		if (!pcpu)
@@ -2191,10 +2391,10 @@ static int rtl_fe_parse_l3(struct rtl_fe_port *port, struct flow_rule *rule,
 			       (data->egress_pppoe ? FE_PPPOE_HLEN : 0);
 	rtl_fe_acct_resolve(data->input->netdev, data->vlan, data->vlan_count,
 			    data->pppoe_input ? (u16)data->pppoe_session : 0,
-			    false, &data->in_acct);
+			    false, data, &data->in_acct);
 	rtl_fe_acct_resolve(data->output->netdev, edit.vlan, edit.count,
 			    data->egress_pppoe ? (u16)(data->egress_pppoe >> 2) : 0,
-			    true, &data->out_acct);
+			    true, data, &data->out_acct);
 	return 0;
 }
 
@@ -2518,11 +2718,32 @@ static bool rtl_fe_neigh_mac(struct net_device *dev, enum rtl_fe_rule_kind kind,
 	return found;
 }
 
+struct rtl_fe_hostpol_walk {
+	const struct rtl_fe_rule *data;
+	const struct net_device *in_dev;
+	const struct net_device *skip;
+	u8 mac[ETH_ALEN];
+};
+
+static int rtl_fe_hostpol_upper_cb(struct net_device *upper,
+				   struct netdev_nested_priv *priv)
+{
+	struct rtl_fe_hostpol_walk *w = priv->data;
+
+	if (upper == w->skip || !net_eq(dev_net(upper), dev_net(w->in_dev)))
+		return 0;
+	if (rtl_fe_neigh_mac(upper, w->data->kind, w->data->key.source, w->mac))
+		return 1;
+	return 0;
+}
+
 /*
  * On routed/SNAT flows, FLOW_ACTION_MANGLE rewrites the Ethernet source MAC to
  * the egress router interface MAC.  After rtl_fe_smac_get() has consumed that
- * egress MAC, resolve the pre-NAT ingress host MAC from the neighbour table on
- * the input port (or its bridge master) so Host Policing SA rules match.
+ * egress MAC, resolve the pre-NAT ingress host MAC from the neighbour table of
+ * the input port or of a device above it, so Host Policing SA rules match.
+ * The layer 3 interface of a port is often such a device: its bridge master,
+ * or a macvlan/VLAN stack above the port.
  */
 static void rtl_fe_resolve_hostpol_source(struct rtl_fe_rule *data)
 {
@@ -2541,13 +2762,25 @@ static void rtl_fe_resolve_hostpol_source(struct rtl_fe_rule *data)
 
 	rcu_read_lock();
 	master = netdev_master_upper_dev_get_rcu(in_dev);
-	dev_hold(master);
-	rcu_read_unlock();
-	if (master) {
-		if (rtl_fe_neigh_mac(master, data->kind, data->key.source, mac))
-			ether_addr_copy(data->source, mac);
-		dev_put(master);
+	if (master &&
+	    rtl_fe_neigh_mac(master, data->kind, data->key.source, mac)) {
+		ether_addr_copy(data->source, mac);
+	} else {
+		struct rtl_fe_hostpol_walk walk = {
+			.data = data,
+			.in_dev = in_dev,
+			.skip = master,
+		};
+		struct netdev_nested_priv priv = {
+			.data = &walk,
+		};
+
+		if (netdev_walk_all_upper_dev_rcu(in_dev,
+						  rtl_fe_hostpol_upper_cb,
+						  &priv))
+			ether_addr_copy(data->source, walk.mac);
 	}
+	rcu_read_unlock();
 }
 
 /*

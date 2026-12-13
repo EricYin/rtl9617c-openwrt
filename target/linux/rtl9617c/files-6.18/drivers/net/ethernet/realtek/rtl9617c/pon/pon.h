@@ -59,6 +59,13 @@ struct rtl_xgtc_puc_saved {
 	unsigned int pvt[32][5], cir[256][2], pir[256][2], backpressure[192];
 };
 
+struct rtl_xgpon_omcc_aes {
+	bool encrypted, valid, was_ready, pending_toggle;
+	u8 retries;
+	int error;
+	unsigned long retry_at;
+};
+
 struct rtl_itu_path_state {
 	struct rcu_head rcu;
 	struct rtl_itu_paths paths;
@@ -228,6 +235,7 @@ struct rtl9617c_pon {
 	u32 xgpon_pending_status;
 	bool xgpon_pending_valid;
 	bool xgpon_enabled, xgpon_omcc_ready, xgpon_key_ready;
+	struct rtl_xgpon_omcc_aes xgpon_aes;
 	u8 xgpon_last_state, xgpon_tag[8];
 	u16 xgpon_omcc_id;
 	u32 xgpon_last_irq;
@@ -280,6 +288,8 @@ int rtl_pon_xgpon_prepare_locked(struct rtl9617c_pon *pon);
 int rtl_pon_xgpon_activation_locked(struct rtl9617c_pon *pon, bool enable);
 void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon);
 void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon);
+int rtl_xgpon_update_omcc_aes(struct rtl9617c_pon *pon, const struct rtl_dq_io *io,
+			      bool toggle);
 void rtl_pon_xgpon_recovery(struct work_struct *work);
 void rtl_pon_xgpon_health(struct work_struct *work);
 void rtl_pon_xgpon_optical_irq(struct rtl9617c_pon *pon, u32 events);

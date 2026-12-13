@@ -213,14 +213,22 @@ static inline int rtl_xgpon_upstream_gem_set(const struct rtl_dq_io *io,
 
 /* DSFP OMCC-AES change mirrors the transmit mode into all eight OMCC GEMs.
  * Read the live mode so a MAC reset cannot leave a separate toggle stale. */
-static inline int rtl_xgpon_omcc_aes_toggle(const struct rtl_dq_io *io)
+static inline int rtl_xgpon_omcc_aes_toggle(const struct rtl_dq_io *io,
+					    struct rtl_xgpon_omcc_aes *update)
 {
 	unsigned int encrypted, word;
 	int ret = io->indirect(io->context, 0x4618, 0x80000000U);
 
 	if (ret)
 		return ret;
-	encrypted = (io->read(io->context, 0x461c) ^ (1U << 17)) & (1U << 17);
+	if (!update->valid) {
+		bool live = !!(io->read(io->context, 0x461c) & (1U << 17));
+
+		update->encrypted = live ^ update->pending_toggle;
+		update->valid = true;
+		update->pending_toggle = false;
+	}
+	encrypted = (unsigned int)update->encrypted << 17;
 	for (unsigned int i = 0; i < 8; i++) {
 		if (i) {
 			ret = io->indirect(io->context, 0x4618, 0x80000000U | i);

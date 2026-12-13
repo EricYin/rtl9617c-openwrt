@@ -558,7 +558,7 @@ static void l2tm_es_set_weights(struct rtl9617c_ni *ni, unsigned int port_id,
 	rtl_ni_write(ni, RTL_L2TM_ES_VOQ7_4_W(idx), w74);
 
 	/*
-	 * Offloaded PON -> LAN and LAN -> LAN flows traverse L3QM DeepQ port
+	 * Offloaded PON/Wi-Fi/LAN -> LAN flows traverse L3QM DeepQ port
 	 * (8 + port_id); sync its L3TM ES weights so strict/WRR applies across
 	 * DeepQ as well as L2TM ES.
 	 */

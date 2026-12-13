@@ -2827,6 +2827,41 @@ void rtl_fe_unregister_audit_hook(rtl_fe_audit_lookup_fn fn)
 }
 EXPORT_SYMBOL_GPL(rtl_fe_unregister_audit_hook);
 
+static bool rtl_fe_audit_is_uplink(const struct rtl_fe_rule *data)
+{
+	bool in_br, out_br, in_ap, out_ap, egress_pppoe;
+
+	if (!data->input || !data->output)
+		return true;
+	if (data->input->source == FE_SOURCE_PON)
+		return false;
+	if (data->output->source == FE_SOURCE_PON)
+		return true;
+
+	/* Ethernet WAN (non-PON): NAT direction is authoritative for SNAT/DNAT. */
+	if (data->action.translate)
+		return !data->action.translate_destination;
+
+	/* PPPoE encapsulation on Ethernet WAN (covers native IPv6 over PPPoE). */
+	egress_pppoe = data->egress_pppoe != 0;
+	if (data->pppoe_input != egress_pppoe)
+		return egress_pppoe;
+
+	/* Bridged LAN port vs standalone routed Ethernet/WISP WAN port. */
+	in_br = data->input->netdev && netif_is_bridge_port(data->input->netdev);
+	out_br = data->output->netdev && netif_is_bridge_port(data->output->netdev);
+	if (in_br != out_br)
+		return in_br;
+
+	/* Unbridged Wi-Fi AP port vs wired Ethernet WAN. */
+	in_ap = data->input->wifi_id && !rtl_fe_wifi_client(data->input);
+	out_ap = data->output->wifi_id && !rtl_fe_wifi_client(data->output);
+	if (in_ap != out_ap)
+		return in_ap;
+
+	return true;
+}
+
 static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 			      struct rtl_fe_flow *flow)
 {
@@ -2843,7 +2878,7 @@ static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 	t.family = (data->kind == RTL_FE_RULE_IPV6) ? AF_INET6 : AF_INET;
 	t.proto = data->key.protocol;
 	t.cos = data->action.cos;
-	t.uplink = (data->input->source != FE_SOURCE_PON);
+	t.uplink = rtl_fe_audit_is_uplink(data);
 
 	if (t.uplink) {
 		t.sport = htons(data->key.source_port);
@@ -4464,7 +4499,8 @@ static void rtl_fe_neigh_work(struct work_struct *work)
 			continue;
 		for (i = 0; !hit && i < count; i++) {
 			if (ether_addr_equal(flow->destination, macs[i]) ||
-			    ether_addr_equal(flow->ethernet_source, macs[i]))
+			    ether_addr_equal(flow->ethernet_source, macs[i]) ||
+			    ether_addr_equal(flow->hostpol_source, macs[i]))
 				hit = true;
 		}
 		if (hit)

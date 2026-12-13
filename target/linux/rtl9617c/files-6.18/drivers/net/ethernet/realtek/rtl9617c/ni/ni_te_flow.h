@@ -227,6 +227,7 @@ struct dentry;
 #define RTL_TE_HOSTPOL_MIB_IN_BASE	0xC0u		/* + entry index */
 #define RTL_TE_HOSTPOL_MIB_EG_BASE	0xE0u		/* + entry index */
 #define RTL_TE_HOSTPOL_RATE_MAX		0x1F3FFFFu	/* 32767999 kbps */
+#define RTL_TE_HOSTPOL_BURST_MIN	64u		/* 16 KiB (256B units) */
 #define RTL_TE_HOSTPOL_VMETER_NONE	0xFFu
 #define RTL_TE_HOSTPOL_VMETER_AUTO	0xFFu
 #define RTL_TE_HOSTPOL_DIR_INGRESS	0u		/* SA host policing */

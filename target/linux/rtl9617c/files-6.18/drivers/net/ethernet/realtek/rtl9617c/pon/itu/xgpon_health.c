@@ -171,6 +171,31 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 		pon->xgpon_health_at = jiffies + HZ;
 		reason = rtl_xgpon_health_check(pon, state);
 	}
+	if (!reason && state == 3 && pon->xgpon_aes.error &&
+	    time_after_eq(jiffies, pon->xgpon_aes.retry_at) &&
+	    !(readl(pon->mac + RTL_XGTC_4D28) & readl(pon->mac + RTL_XGTC_4D2C))) {
+		int error = pon->xgpon_aes.error;
+
+		ret = rtl_xgpon_update_omcc_aes(pon, &io, false);
+		if (ret) {
+			if (++pon->xgpon_aes.retries < 5) {
+				dev_err(pon->dev, "XGTC OMCC AES mode update retry failed: %d\n", ret);
+				goto reschedule;
+			}
+			dev_err(pon->dev, "XGTC OMCC AES mode update abandoned after five retries: %d\n", ret);
+			pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
+			pon->xgpon_activation_error = ret;
+		} else {
+			dev_info(pon->dev, "XGTC OMCC AES mode update recovered\n");
+			if (pon->xgpon_activation_error == error)
+				pon->xgpon_activation_error = 0;
+			if (pon->xgpon_omcc_ready && pon->xgpon_key_ready) {
+				netif_carrier_on(pon->omci_device);
+				rtl_pon_dying_gasp_prepare(pon);
+			}
+			rtl_pon_itu_carrier(pon);
+		}
+	}
 	if (reason) {
 		pon->xgpon_reset_reason = reason;
 		dev_err(pon->dev, "XGTC hardware stalled reason=%u ACTP=%08x grants=%08x PLOAM_TX=%08x\n",

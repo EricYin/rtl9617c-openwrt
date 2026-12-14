@@ -365,6 +365,7 @@ struct rtl9617c_ni {
 	atomic_long_t rx_zerocopy_pkts;
 	atomic_long_t rx_copybreak_pkts;
 	atomic_long_t rx_alloc_fallback;
+	atomic_long_t rx_drop_alloc, rx_drop_wifi, rx_drop_source, rx_drop_lan;
 	atomic_long_t tx_sg_pkts;
 	atomic_long_t tx_tso_pkts;
 	atomic_long_t tx_bounce_pkts;

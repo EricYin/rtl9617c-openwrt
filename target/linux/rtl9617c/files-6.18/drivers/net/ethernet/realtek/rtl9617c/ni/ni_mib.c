@@ -31,6 +31,7 @@ static const char rtl_ni_extra_names[][ETH_GSTRING_LEN] = {
 	"ni_rx_zerocopy", "ni_rx_copybreak", "ni_rx_alloc_fallback",
 	"ni_tx_sg", "ni_tx_tso", "ni_tx_bounce",
 	"ni_rx_q0", "ni_rx_q1", "ni_rx_q2", "ni_rx_q3",
+	"ni_rx_drop_alloc", "ni_rx_drop_wifi", "ni_rx_drop_source", "ni_rx_drop_lan",
 };
 
 static bool rtl_ni_mib_skip(unsigned int dir, unsigned int index)
@@ -507,8 +508,13 @@ void rtl_ni_get_ethtool_stats(struct net_device *dev,
 	data[count + 6] = atomic_long_read(&ni->tx_tso_pkts);
 	data[count + 7] = atomic_long_read(&ni->tx_bounce_pkts);
 	BUILD_BUG_ON(RTL_NI_RX_QUEUES != 4);
+	BUILD_BUG_ON(ARRAY_SIZE(rtl_ni_extra_names) != 16);
 	data[count + 8] = atomic_long_read(&ni->qm.rxq[0].rx_pkts);
 	data[count + 9] = atomic_long_read(&ni->qm.rxq[1].rx_pkts);
 	data[count + 10] = atomic_long_read(&ni->qm.rxq[2].rx_pkts);
 	data[count + 11] = atomic_long_read(&ni->qm.rxq[3].rx_pkts);
+	data[count + 12] = atomic_long_read(&ni->rx_drop_alloc);
+	data[count + 13] = atomic_long_read(&ni->rx_drop_wifi);
+	data[count + 14] = atomic_long_read(&ni->rx_drop_source);
+	data[count + 15] = atomic_long_read(&ni->rx_drop_lan);
 }

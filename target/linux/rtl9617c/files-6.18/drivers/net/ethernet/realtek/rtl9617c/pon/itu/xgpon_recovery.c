@@ -222,6 +222,7 @@ int rtl_xgpon_mac_restart_locked(struct rtl9617c_pon *pon, bool phy)
 	rtl_pon_dying_gasp_stop(pon);
 	pon->itu_line_epoch++;
 	pon->xgpon_omcc_ready = false;
+	pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
 	pon->omci_master_key_valid = false;
 	pon->xgpon_key_valid = 0;
 	pon->xgpon_key_state = 0;

@@ -60,6 +60,9 @@
 
 #define RTL_FE_HASH_ENTRIES		65536
 #define RTL_FE_HASH_BUCKET		32
+#define RTL_FE_AGE_SLOTS		32
+#define RTL_FE_AGE_ROWS			(RTL_FE_HASH_ENTRIES / RTL_FE_AGE_SLOTS)
+#define RTL_FE_AGE_ROW_WORDS		4
 #define RTL_FE_ACTION_BYTES		48
 #define RTL_FE_DEFAULT_ENTRIES		32
 #define RTL_FE_OVERFLOW_ENTRIES		64
@@ -389,6 +392,10 @@ void rtl_fe_dma_tables(struct rtl_fe *fe, u32 address, u32 address_high);
 void rtl_fe_cache_start(struct rtl_fe *fe);
 int rtl_fe_age_write(struct rtl_fe *fe, unsigned int index, unsigned int age);
 int rtl_fe_age_read(struct rtl_fe *fe, unsigned int index, unsigned int *age);
+int rtl_fe_age_row_read(struct rtl_fe *fe, unsigned int row,
+			u32 words[RTL_FE_AGE_ROW_WORDS]);
+int rtl_fe_age_row_write(struct rtl_fe *fe, unsigned int row,
+			 const u32 words[RTL_FE_AGE_ROW_WORDS]);
 int rtl_fe_cache_command(struct rtl_fe *fe, unsigned int index, u16 crc16,
 			 unsigned int command);
 int rtl_fe_cam_protocol_get(struct rtl_fe *fe, struct rtl_fe_cam_protocol *cam,

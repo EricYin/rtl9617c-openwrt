@@ -4,6 +4,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/processor.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
 
@@ -550,10 +551,16 @@ static inline void rtl_ne_rmw(struct regmap *regs, unsigned int reg, u32 clear,
 static inline int rtl_ne_indirect(struct regmap *regs, unsigned int reg, u32 cmd,
 				  u32 busy)
 {
-	unsigned int status;
+	unsigned int status, i;
 
 	regmap_write(regs, reg, cmd);
-	return regmap_read_poll_timeout(regs, reg, status, !(status & busy), 1,
+	for (i = 0; i < 64; i++) {
+		regmap_read(regs, reg, &status);
+		if (!(status & busy))
+			return 0;
+		cpu_relax();
+	}
+	return regmap_read_poll_timeout(regs, reg, status, !(status & busy), 10,
 					RTL_NI_INDIRECT_TIMEOUT_US);
 }
 

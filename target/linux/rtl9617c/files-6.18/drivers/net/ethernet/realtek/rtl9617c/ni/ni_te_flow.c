@@ -1133,36 +1133,43 @@ static void te_hostpol_resolve(struct rtl_te_hostpol *h, unsigned int entry)
 }
 
 /*
- * Program one direction: read the live profile, replace only CIR/PIR and
- * write it back (the vendor rate path uses profile flags 0x1B, CIR/PIR only,
- * so CBS/PBS are never touched).  A rate of 0 programs the highest encodable
- * rate, which is the numeric value the vendor treats as "no limit" while
- * keeping the slot counting.
+ * Program one direction with CIR = PIR and rate-scaled CBS/PBS.
+ *
+ * A rate of 0 programs the highest encodable rate and max burst (4095),
+ * which is the numeric value the vendor treats as "no limit" while keeping
+ * the slot counting.  Active rate limits scale CBS/PBS in 256-byte units
+ * (~128 ms per bucket, min 16 KiB = 64 units) so low upload caps (e.g.
+ * 1..10 Mbps) do not burst ~2 MiB above the configured limit.
  */
 static int te_hostpol_program_rate(struct rtl_te_flow *te, unsigned int slot,
 				   u32 kbps)
 {
 	struct rtl_te_policer_profile p;
 	u32 words[3];
-	u16 hi, lo;
+	u16 hi, lo, burst;
 	int ret;
 
-	if (!kbps || kbps >= RTL_TE_HOSTPOL_RATE_MAX)
+	if (!kbps || kbps >= RTL_TE_HOSTPOL_RATE_MAX) {
 		kbps = RTL_TE_HOSTPOL_RATE_MAX;
+		burst = L3TE_POL_BURST_MAX;
+	} else {
+		burst = (u16)clamp_t(u32, kbps / 16u,
+				     RTL_TE_HOSTPOL_BURST_MIN,
+				     L3TE_POL_BURST_MAX);
+	}
 
 	ret = te_policer_encode_rate((u64)kbps * 1000u, &hi, &lo);
 	if (ret)
 		return ret;
 
-	ret = te_pol_profile_read(te, L3TE_POL_FLOW_ACC, L3TE_POL_FLOW_IDX_BITS,
-				  slot, words);
-	if (ret)
-		return ret;
-	te_policer_unpack(words, &p);
-	p.cir_hi = hi;
-	p.cir_lo = lo;
-	p.pir_hi = hi;
-	p.pir_lo = lo;		/* CIR = PIR (_rtk_fc_g3L3Policer_set) */
+	p = (struct rtl_te_policer_profile){
+		.cir_hi = hi,
+		.cir_lo = lo,
+		.cbs = burst,
+		.pir_hi = hi,
+		.pir_lo = lo,	/* CIR = PIR (_rtk_fc_g3L3Policer_set) */
+		.pbs = burst,
+	};
 	te_policer_pack(&p, words);
 	return te_pol_profile_write(te, L3TE_POL_FLOW_ACC,
 				    L3TE_POL_FLOW_IDX_BITS, slot, words);

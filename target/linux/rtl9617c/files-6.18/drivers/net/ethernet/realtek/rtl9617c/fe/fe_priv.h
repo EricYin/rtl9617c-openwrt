@@ -385,7 +385,9 @@ static inline bool rtl_fe_use_deep_queue(const struct rtl_fe *fe,
 	if (out->destination >= FE_DEEPQ_DEST)
 		return true;
 	return fe->lan_deepq &&
-	       (in->source == FE_SOURCE_PON || rtl_fe_is_lan_dest(in->source)) &&
+	       (in->source == FE_SOURCE_PON ||
+		in->source == FE_SOURCE_WIFI ||
+		rtl_fe_is_lan_dest(in->source)) &&
 	       rtl_fe_is_lan_dest(out->destination);
 }
 

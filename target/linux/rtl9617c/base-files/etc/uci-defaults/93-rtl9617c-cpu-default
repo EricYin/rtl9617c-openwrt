@@ -8,7 +8,7 @@
 board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
 case "$board" in
 tianyi,tyfca1*)
-	frequency=900000
+	frequency=700000
 	;;
 *)
 	frequency=1000000

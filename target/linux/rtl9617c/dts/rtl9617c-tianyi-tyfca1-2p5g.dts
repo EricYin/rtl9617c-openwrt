@@ -281,7 +281,6 @@
 		 * rfe 54 is a real eFEM table set, so the FEM's PA/LNA are
 		 * brought up by the stock code paths.
 		 */
-		realtek,preserve-xtal-si-ctrl;
 		realtek,rfe-type = <54>;
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_radio0>;

@@ -392,6 +392,13 @@
 					function = "multi-fn";
 				};
 			};
+
+			spi0_fpga_pins: spi0-fpga {
+				data-signals {
+					pins = "GPIO_006", "GPIO_007", "PMUX_105";
+					function = "multi-fn";
+				};
+			};
 		};
 
 		spare_reg: spare@4f432945c {

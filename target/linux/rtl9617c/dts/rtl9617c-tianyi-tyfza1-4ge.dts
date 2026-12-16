@@ -469,13 +469,15 @@
 		reg-names = "spi";
 		clocks = <&apb_clk>;
 		pinctrl-names = "spi";
-		pinctrl-0 = <&spi0_pins>;
+		pinctrl-0 = <&spi0_fpga_pins>;
 		mdio-bus = <&mdio>;
 		mdio-addr = <0x0f>;
 		enable-gpios = <&gpio_bank3 9 GPIO_ACTIVE_HIGH>;
 		init-b-gpios = <&gpio_bank4 8 GPIO_ACTIVE_HIGH>;
 		done-gpios = <&gpio_bank4 9 GPIO_ACTIVE_HIGH>;
 		prog-b-gpios = <&gpio_bank4 10 GPIO_ACTIVE_HIGH>;
+		cs-as-input-gpios = <&gpio_bank0 13 GPIO_ACTIVE_HIGH>;
+		rxd-as-input-gpios = <&gpio_bank0 14 GPIO_ACTIVE_HIGH>;
 		nvmem-cells = <&fpga_image>, <&bosa_olt_calibration>, <&fpga_ciphertext>;
 		nvmem-cell-names = "bitstream", "calibration", "ciphertext";
 	};

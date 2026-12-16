@@ -218,8 +218,8 @@ static void rtl9617c_gphy_bus_write_paged(struct mii_bus *bus, u8 addr,
 {
 	mutex_lock(&bus->mdio_lock);
 	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, page);
-	usleep_range(1000, 1200);
 	__mdiobus_write(bus, addr, reg, val);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
 	mutex_unlock(&bus->mdio_lock);
 }
 
@@ -565,7 +565,7 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 			if (i < 3)
 				usleep_range(1000, 1200);
 			else
-				msleep(10);
+				usleep_range(10000, 12000);
 		}
 	}
 
@@ -583,10 +583,7 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 
 		rtl9617c_gphy_bus_write_paged(bus, addrs[idx], tbl[i].page,
 					      tbl[i].reg, tbl[i].val);
-		usleep_range(1000, 1200);
 	}
-	for (i = 0; i < 4; i++)
-		mdiobus_write(bus, addrs[i], RTL9617C_PAGE_SELECT, 0);
 
 	writel(wrap13 | RTL9617C_WRAP_PATCH_DONE,
 	       wrap + RTL9617C_WRAP_GPHY_CTRL13_OFF);

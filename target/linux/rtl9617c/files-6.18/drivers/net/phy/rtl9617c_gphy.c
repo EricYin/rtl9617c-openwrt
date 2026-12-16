@@ -2,9 +2,10 @@
 /*
  * Realtek RTL9617C / Taurus internal quad Gigabit Ethernet PHY driver
  *
- * Applies chip-revision-specific firmware patch tables, warm-repatch reset
- * handling, BMCR power-up, page 0x0a43 reg24 bit7 clear, optional eFuse
- * nvmem calibration, and internal C22-paged EEE MMD support while preserving
+ * Configures WRAP_GPHY OCP timeout, handles warm-repatch reset, applies
+ * optional eFuse nvmem calibration, chip-revision SRAM patch tables, and
+ * revB MCU voltage patch, clears BMCR power-down and page 0x0a43 reg24
+ * bit7, and provides internal C22-paged EEE MMD support while preserving
  * Devicetree LED controller settings (page 0x0d04 left untouched).
  */
 
@@ -181,22 +182,6 @@ static void rtl9617c_gphy_discover_addrs(struct phy_device *phydev,
 	}
 }
 
-static int rtl9617c_gphy_addr_to_slot(struct phy_device *phydev,
-				       const u8 addrs[4])
-{
-	unsigned int i;
-
-	for (i = 0; i < 4; i++) {
-		if (addrs[i] == phydev->mdio.addr)
-			return i;
-	}
-
-	if (phydev->mdio.addr >= 1 && phydev->mdio.addr <= 4)
-		return phydev->mdio.addr - 1;
-
-	return phydev->mdio.addr & 0x3U;
-}
-
 static int rtl9617c_gphy_bus_modify(struct mii_bus *bus, u8 addr, u16 reg,
 				    u16 mask, u16 set)
 {
@@ -260,15 +245,15 @@ out:
 	return ret;
 }
 
-static void rtl9617c_gphy_write_sram(struct phy_device *phydev, u16 addr,
-				     u16 val)
+static void rtl9617c_gphy_bus_write_sram(struct mii_bus *bus, u8 addr,
+					 u16 sram_addr, u16 val)
 {
-	phy_lock_mdio_bus(phydev);
-	__phy_write(phydev, RTL9617C_PAGE_SELECT, 0x0a43);
-	__phy_write(phydev, RTL9617C_SRAM_ADDR, addr);
-	__phy_write(phydev, RTL9617C_SRAM_DATA, val);
-	__phy_write(phydev, RTL9617C_PAGE_SELECT, 0);
-	phy_unlock_mdio_bus(phydev);
+	mutex_lock(&bus->mdio_lock);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0x0a43);
+	__mdiobus_write(bus, addr, RTL9617C_SRAM_ADDR, sram_addr);
+	__mdiobus_write(bus, addr, RTL9617C_SRAM_DATA, val);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
+	mutex_unlock(&bus->mdio_lock);
 }
 
 static void *rtl9617c_read_nvmem_pair(struct device_node *start,
@@ -402,6 +387,52 @@ static bool rtl9617c_is_rev_a(void)
 	return ((id >> 28) & 0xfU) == 0U;
 }
 
+static void rtl9617c_gphy_bus_apply_efuse(struct mii_bus *bus, u8 addr,
+					  int slot)
+{
+	const struct rtl9617c_gphy_efuse *ef = &rtl9617c_gphy_efuse_data;
+	const struct rtl9617c_gphy_efuse_port *pe;
+	u32 param = ef->param;
+
+	if (!ef->valid || (param & RTL9617C_EFUSE_PARAM_SW_PATCH) ||
+	    slot < 0 || slot >= 4)
+		return;
+
+	pe = &ef->ports[slot];
+
+	if (param & RTL9617C_EFUSE_PARAM_RC_L) {
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcd, 22, pe->rc_l);
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcd, 23, pe->rc_l);
+		rtl9617c_gphy_bus_write_sram(bus, addr, 0x8330, pe->rc_l);
+	}
+
+	if (param & RTL9617C_EFUSE_PARAM_RC_S)
+		rtl9617c_gphy_bus_write_sram(bus, addr, 0x8332, pe->rc_s);
+
+	if (param & RTL9617C_EFUSE_PARAM_R) {
+		u16 r = pe->r;
+		u16 msb = ef->r_cal_msb >> (slot * 4);
+		u16 r0 = (r & 0xfU) | (((msb >> 0) & 0x1U) << 4);
+		u16 r1 = ((r >> 4) & 0xfU) | (((msb >> 1) & 0x1U) << 4);
+		u16 r2 = ((r >> 8) & 0xfU) | (((msb >> 2) & 0x1U) << 4);
+		u16 r3 = ((r >> 12) & 0xfU) | (((msb >> 3) & 0x1U) << 4);
+		u16 v0 = (r1 << 8) | r0;
+		u16 v1 = (r3 << 8) | r2;
+
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcf, 21, v0);
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcf, 20, v1);
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcf, 19, v0);
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bcf, 18, v1);
+	}
+
+	if (param & RTL9617C_EFUSE_PARAM_AMP)
+		rtl9617c_gphy_bus_write_paged(bus, addr, 0x0bca, 22, pe->amp);
+
+	rtl9617c_gphy_bus_modify_paged(bus, addr, 0x0a4a, 17, BIT(8),
+				       (param & RTL9617C_EFUSE_PARAM_500M) ?
+				       0 : BIT(8));
+}
+
 static unsigned int
 rtl9617c_gphy_apply_voltage_patch(struct phy_device *phydev,
 				  struct mii_bus *bus, const u8 addrs[4])
@@ -509,8 +540,8 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	void __iomem *wrap;
 	unsigned int vpatched = 0;
 	unsigned int len, i;
-	bool rev_a;
 	u32 wrap12, wrap13;
+	bool rev_a;
 
 	if (rtl9617c_gphy_patched)
 		return;
@@ -519,6 +550,7 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	if (!wrap)
 		return;
 
+	/* Maximize internal GPHY OCP timeout (default 0x1f -> 0xff) per SDK */
 	wrap12 = readl(wrap + RTL9617C_WRAP_GPHY_CTRL12_OFF);
 	writel(wrap12 | RTL9617C_WRAP_OCP_TIMEOUT_MAX,
 	       wrap + RTL9617C_WRAP_GPHY_CTRL12_OFF);
@@ -536,6 +568,10 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 				msleep(10);
 		}
 	}
+
+	/* Apply OTP eFuse calibration to all 4 GPHY slots before SRAM patch */
+	for (i = 0; i < 4; i++)
+		rtl9617c_gphy_bus_apply_efuse(bus, addrs[i], i);
 
 	rev_a = rtl9617c_is_rev_a();
 	tbl = rev_a ? rtl9617c_gphy_patch_rev_a : rtl9617c_gphy_patch_rev_b;
@@ -582,64 +618,20 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 		    vpatched);
 }
 
-static void rtl9617c_gphy_apply_efuse(struct phy_device *phydev, int slot)
-{
-	const struct rtl9617c_gphy_efuse *ef = &rtl9617c_gphy_efuse_data;
-	const struct rtl9617c_gphy_efuse_port *pe;
-	u32 param = ef->param;
-
-	if (!ef->valid || (param & RTL9617C_EFUSE_PARAM_SW_PATCH) ||
-	    slot < 0 || slot >= 4)
-		return;
-
-	pe = &ef->ports[slot];
-
-	if (param & RTL9617C_EFUSE_PARAM_RC_L) {
-		phy_write_paged(phydev, 0x0bcd, 22, pe->rc_l);
-		phy_write_paged(phydev, 0x0bcd, 23, pe->rc_l);
-		rtl9617c_gphy_write_sram(phydev, 0x8330, pe->rc_l);
-	}
-
-	if (param & RTL9617C_EFUSE_PARAM_RC_S)
-		rtl9617c_gphy_write_sram(phydev, 0x8332, pe->rc_s);
-
-	if (param & RTL9617C_EFUSE_PARAM_R) {
-		u16 r = pe->r;
-		u16 msb = ef->r_cal_msb >> (slot * 4);
-		u16 r0 = (r & 0xfU) | (((msb >> 0) & 0x1U) << 4);
-		u16 r1 = ((r >> 4) & 0xfU) | (((msb >> 1) & 0x1U) << 4);
-		u16 r2 = ((r >> 8) & 0xfU) | (((msb >> 2) & 0x1U) << 4);
-		u16 r3 = ((r >> 12) & 0xfU) | (((msb >> 3) & 0x1U) << 4);
-		u16 v0 = (r1 << 8) | r0;
-		u16 v1 = (r3 << 8) | r2;
-
-		phy_write_paged(phydev, 0x0bcf, 21, v0);
-		phy_write_paged(phydev, 0x0bcf, 20, v1);
-		phy_write_paged(phydev, 0x0bcf, 19, v0);
-		phy_write_paged(phydev, 0x0bcf, 18, v1);
-	}
-
-	if (param & RTL9617C_EFUSE_PARAM_AMP)
-		phy_write_paged(phydev, 0x0bca, 22, pe->amp);
-
-	phy_modify_paged(phydev, 0x0a4a, 17, BIT(8),
-			 (param & RTL9617C_EFUSE_PARAM_500M) ? 0 : BIT(8));
-}
-
 static int rtl9617c_gphy_config_init(struct phy_device *phydev)
 {
 	u8 addrs[4] = { };
 	int ret;
-	int slot;
 
 	mutex_lock(&rtl9617c_gphy_patch_lock);
-	rtl9617c_gphy_discover_addrs(phydev, addrs);
-	slot = rtl9617c_gphy_addr_to_slot(phydev, addrs);
-	rtl9617c_gphy_apply_global_patch(phydev, addrs);
 	ret = rtl9617c_load_efuse_once(phydev);
-	mutex_unlock(&rtl9617c_gphy_patch_lock);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&rtl9617c_gphy_patch_lock);
 		return ret;
+	}
+	rtl9617c_gphy_discover_addrs(phydev, addrs);
+	rtl9617c_gphy_apply_global_patch(phydev, addrs);
+	mutex_unlock(&rtl9617c_gphy_patch_lock);
 
 	/* Ensure BMCR power-down is cleared and leave page 0x0d04 DT LEDs alone */
 	phy_modify(phydev, MII_BMCR, BMCR_PDOWN, 0);
@@ -648,7 +640,6 @@ static int rtl9617c_gphy_config_init(struct phy_device *phydev)
 	/* Clear page 0x0a43 reg 24 bit 7 per SDK internal GPHY init */
 	phy_modify_paged(phydev, 0x0a43, 24, BIT(7), 0);
 
-	rtl9617c_gphy_apply_efuse(phydev, slot);
 	phy_write(phydev, RTL9617C_PAGE_SELECT, 0);
 
 	return 0;

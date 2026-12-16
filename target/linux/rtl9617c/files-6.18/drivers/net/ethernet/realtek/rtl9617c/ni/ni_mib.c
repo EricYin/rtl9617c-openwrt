@@ -153,7 +153,7 @@ static int rtl_ni_mib_wait(struct rtl9617c_ni *ni, u32 reg)
 static int rtl_ni_ge_read_cnt_ro(struct rtl9617c_ni *ni, u32 access_reg,
 				 unsigned int port, u32 id, u64 *val)
 {
-	u32 hi, lo;
+	u32 hi = 0, lo;
 	int ret;
 
 	rtl_ni_write(ni, access_reg,
@@ -162,8 +162,9 @@ static int rtl_ni_ge_read_cnt_ro(struct rtl9617c_ni *ni, u32 access_reg,
 	if (ret)
 		return ret;
 
-	hi = rtl_ni_read(ni, access_reg + RTL_NI_MIB_DATA_HI);
 	lo = rtl_ni_read(ni, access_reg + RTL_NI_MIB_DATA_LO);
+	if (id >= MIB_RX_BYTES)
+		hi = rtl_ni_read(ni, access_reg + RTL_NI_MIB_DATA_HI);
 	*val = ((u64)hi << 32) | lo;
 
 	return 0;
@@ -233,15 +234,33 @@ static int rtl_ni_mib_p6_update_locked(struct rtl9617c_ni *ni)
 		if (ret)
 			return ret;
 
-		delta = (raw - c->p6_prev[id]) & RTL_NI_XGE_CNT_MASK;
+		if (!c->p6_init) {
+			c->p6_prev[id] = raw;
+			c->p6_mib[id] = raw;
+			continue;
+		}
+
+		if (raw >= c->p6_prev[id]) {
+			delta = raw - c->p6_prev[id];
+		} else if (c->p6_prev[id] >= BIT_ULL(47) && raw < BIT_ULL(46)) {
+			/* Genuine 48-bit wraparound */
+			delta = (raw - c->p6_prev[id]) & RTL_NI_XGE_CNT_MASK;
+		} else {
+			/* Hardware counter reset (e.g. SerDes/QXGMII reset) */
+			delta = raw;
+		}
 		c->p6_prev[id] = raw;
 		c->p6_mib[id] += delta;
 	}
 
 	crc_err = c->p6_mib[0x06];
 	align_err = c->p6_mib[0x07];
+	/*
+	 * Exclude p6_mib[0x15] (rx_giant_frames): XGE RMON counts valid >1518 B
+	 * frames (e.g. 1522 B 802.1Q VLAN / Baby Jumbo) there, not errors.
+	 */
 	len_err = c->p6_mib[0x12] + c->p6_mib[0x13] + c->p6_mib[0x14] +
-		  c->p6_mib[0x15] + c->p6_mib[0x16];
+		  c->p6_mib[0x16];
 	err_total = max_t(u64, c->p6_mib[0x0f], crc_err + align_err + len_err);
 
 	if (!c->p6_init) {
@@ -311,10 +330,15 @@ void rtl_ni_mib_record_ge(unsigned int port, const u64 *v)
 
 	rx_pkts = v[0] + v[1] + v[2];
 	rx_crc = v[3];
-	rx_len = v[4] + v[5] + v[6] + v[7];
+	/*
+	 * Exclude v[6] (RXMIB 0x0b rx_oversize) and v[14] (TXMIB 0x08
+	 * tx_oversize): these RMON counters increment for valid >1518 B frames
+	 * such as 1522 B 802.1Q VLAN frames, not real frame errors.
+	 */
+	rx_len = v[4] + v[5] + v[7];
 	rx_err = rx_crc + rx_len + v[8];
 	tx_pkts = v[10] + v[11] + v[12];
-	tx_err = v[13] + v[14];
+	tx_err = v[13];
 
 	u64_stats_update_begin(&c->syncp);
 	if (c->ge_clr_on_rd) {

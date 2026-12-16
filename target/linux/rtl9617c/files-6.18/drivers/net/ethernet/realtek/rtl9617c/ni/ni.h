@@ -36,6 +36,9 @@
 #define RTL_NI_DMA_MASK			(RTL_NI_DMA_ENTRIES - 1)
 #define RTL_NI_DMA_BUF_SIZE		2048
 #define RTL_NI_DMA_HDR_LEN		16
+#define RTL_NI_TSO_SLOTS		16U
+#define RTL_NI_TSO_MASK			(RTL_NI_TSO_SLOTS - 1)
+#define RTL_NI_TSO_BUF_SIZE		16384U
 #define RTL_NI_DMA_VP			8
 #define RTL_NI_DMA_GUARD		2
 #define RTL_NI_TX_COPYBREAK		128U
@@ -89,6 +92,7 @@ enum rtl_ni_tx_map_type {
 	RTL_NI_TX_MAP_NONE = 0,
 	RTL_NI_TX_MAP_SINGLE,
 	RTL_NI_TX_MAP_PAGE,
+	RTL_NI_TX_MAP_TSO,
 };
 
 struct rtl_ni_tx_slot {
@@ -108,9 +112,13 @@ struct rtl_ni_dma_ring {
 	dma_addr_t hdrs_dma;
 	void *bufs;
 	dma_addr_t bufs_dma;
+	void *tso_bufs[RTL_NI_TSO_SLOTS];
+	dma_addr_t tso_dma[RTL_NI_TSO_SLOTS];
 	struct rtl_ni_tx_slot *slots;
 	unsigned int head;
 	unsigned int tail;
+	unsigned int tso_head;
+	unsigned int tso_in_flight;
 	unsigned int zc_in_flight;
 	unsigned int zc_skbs;
 	u16 last_hw;
@@ -209,13 +217,14 @@ struct rtl_ni_tx_offload {
 };
 
 /*
- * Linear single-buffer bounce ceiling vs multi-descriptor SG ceiling:
- *  - RTL_NI_TX_GSO_MAX (2032 B) is the single-descriptor bounce limit when
- *    tx_sg=0 (header + payload fit one 2048 B bounce buffer).
+ * Linear single-descriptor TSO ceiling vs multi-descriptor SG ceiling:
+ *  - RTL_NI_TX_GSO_MAX (16368 B) fits one 16 KiB single-descriptor linear TSO
+ *    buffer (header + payload <= 16384 B, and payload <= 16383 B 14-bit
+ *    header_a.pkt_size) safely across all 4 per-CPU VPs when tx_sg=0.
  *  - RTL_NI_TX_GSO_MAX_SG (65500 B) is the multi-descriptor DMA LSO ceiling
  *    when tx_sg=1 (lso_para1 holds a 16-bit frame length up to 65535 B).
  */
-#define RTL_NI_TX_GSO_MAX		(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN)
+#define RTL_NI_TX_GSO_MAX		(RTL_NI_TSO_BUF_SIZE - RTL_NI_DMA_HDR_LEN)
 #define RTL_NI_TX_GSO_MAX_SG		65500U
 
 /* TX offload switches, defined in ni_dma.c; ni_port.c advertises from them. */
@@ -429,13 +438,18 @@ bool rtl_ni_dma_ring_reclaim_timer(struct rtl_ni_dma *dma,
 				   struct rtl_ni_dma_ring *ring);
 bool rtl_ni_dma_ring_avail(const struct rtl_ni_dma_ring *ring,
 			   unsigned int needed);
+static inline bool rtl_ni_dma_ring_tso_avail(const struct rtl_ni_dma_ring *ring)
+{
+	return ring->tso_in_flight < RTL_NI_TSO_SLOTS;
+}
 int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 			   const struct rtl9617c_ni_frame *frame,
-			   unsigned int mtu);
+			   unsigned int mtu, u32 *lso_para0);
 int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 			 struct sk_buff *skb,
 			 const struct rtl9617c_ni_frame *frame,
-			 unsigned int mtu, bool *consumed, bool *used_sg);
+			 unsigned int mtu, u32 lso_para0,
+			 bool *consumed, bool *used_sg);
 void rtl_ni_tx_hdr_build(struct rtl_ni_tx_hdr *hdr,
 			 const struct rtl9617c_ni_frame *frame,
 			 unsigned int len, bool full_header);

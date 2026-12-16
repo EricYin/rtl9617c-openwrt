@@ -41,6 +41,9 @@ static struct net_device *rtl_oam_allocate(struct rtl9617c_pon *pon, unsigned in
 				    RTL9617C_NI_TX_OFFLOAD_FEATURES;
 		dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 		dev->features |= NETIF_F_RXCSUM | offload;
+		dev->vlan_features =
+			(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+			offload;
 		netif_set_tso_max_size(dev, rtl9617c_ni_tx_gso_max());
 		netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
 	}

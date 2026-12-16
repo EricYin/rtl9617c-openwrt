@@ -8,6 +8,7 @@
  * Devicetree LED controller settings (page 0x0d04 left untouched).
  */
 
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/mdio.h>
@@ -31,6 +32,8 @@
 
 #define RTL9617C_GLOBAL_JTAG_ID_PHYS	0xf4320000ULL
 #define RTL9617C_WRAP_GPHY_PHYS		0xf4700000ULL
+#define RTL9617C_WRAP_GPHY_CTRL12_OFF	0x30
+#define RTL9617C_WRAP_OCP_TIMEOUT_MAX	GENMASK(31, 24)
 #define RTL9617C_WRAP_GPHY_CTRL13_OFF	0x34
 #define RTL9617C_WRAP_PATCH_DONE	BIT(12)
 
@@ -349,7 +352,7 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	void __iomem *wrap;
 	unsigned int len, i;
 	bool rev_a;
-	u32 wrap13;
+	u32 wrap12, wrap13;
 
 	if (rtl9617c_gphy_patched)
 		return;
@@ -357,6 +360,10 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	wrap = ioremap(RTL9617C_WRAP_GPHY_PHYS, 0x40);
 	if (!wrap)
 		return;
+
+	wrap12 = readl(wrap + RTL9617C_WRAP_GPHY_CTRL12_OFF);
+	writel(wrap12 | RTL9617C_WRAP_OCP_TIMEOUT_MAX,
+	       wrap + RTL9617C_WRAP_GPHY_CTRL12_OFF);
 
 	wrap13 = readl(wrap + RTL9617C_WRAP_GPHY_CTRL13_OFF);
 	if (wrap13 & RTL9617C_WRAP_PATCH_DONE) {

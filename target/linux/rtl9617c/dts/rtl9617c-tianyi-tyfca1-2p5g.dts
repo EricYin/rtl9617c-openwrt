@@ -20,6 +20,7 @@
  *  - both radios sit on pcie0 + pcie2 (pcie1 is not wired)
  *  - 2.5G jack is switch port 4, 1G jack is switch port 0
  *  - no FTTR FPGA downstream, no FXS, no USB pads at all
+ *  - bank4 pin13, named usb_vbus in the stock DT, powers both WiFi FEMs
  *  - the QSPI flash only has IO0/IO1 wired
  *
  * The radios themselves are the same front end as TYFZA1 (RTL8852CE for 5 GHz,
@@ -170,6 +171,20 @@
 };
 
 /*
+ * The stock firmware calls this usb_vbus, but on TYFCA1 it supplies both
+ * external WiFi FEMs. Keep it enabled independently of the wireless
+ * interfaces, as the stock vbus-chain driver does.
+ */
+&gpio_bank4 {
+	wifi-fem-power {
+		gpio-hog;
+		gpios = <13 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "wifi-fem-power";
+	};
+};
+
+/*
  * The stock firmware drives the BOSA through the hardware I2C controller at
  * 0xf4329160 (100 kHz), so do not add scl-gpios/sda-gpios like TYFZA1 does -
  * that only forces the driver onto the bit-banged recovery path.
@@ -266,7 +281,6 @@
 		 * rfe 54 is a real eFEM table set, so the FEM's PA/LNA are
 		 * brought up by the stock code paths.
 		 */
-		realtek,preserve-xtal-si-ctrl;
 		realtek,rfe-type = <54>;
 		ieee80211-freq-limit = <5150000 5900000>;
 		nvmem-cells = <&wifi_cal_radio0>;

@@ -196,9 +196,9 @@ static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 		return;
 	}
 
-	writel(readl(ni->reset) | GLB_RESET_QXGMII, ni->reset);
+	rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
 	udelay(1);
-	writel(readl(ni->reset) & ~GLB_RESET_QXGMII, ni->reset);
+	rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
 
 	ret = phy_set_speed(port->serdes, speed);
 	if (ret) {

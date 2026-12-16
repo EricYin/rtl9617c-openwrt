@@ -469,7 +469,8 @@ static void taurus_lane_rate(struct taurus_serdes *serdes, int speed)
 	taurus_glb_rmw(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_PCS,
 		       serdes->ctrl + TAURUS_LANE_CTRL_PCS,
 		       TAURUS_LANE_PCS_RATE | TAURUS_LANE_PCS_ABILITY |
-		       TAURUS_LANE_PCS_SPEED | TAURUS_LANE_PCS_2500,
+		       TAURUS_LANE_PCS_SPEED |
+		       (speed == SPEED_2500 ? TAURUS_LANE_PCS_2500 : 0),
 		       taurus_lane_pcs(0, speed));
 	serdes->speed = speed;
 }

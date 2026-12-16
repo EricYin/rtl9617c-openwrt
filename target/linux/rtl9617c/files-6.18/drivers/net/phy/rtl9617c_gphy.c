@@ -11,6 +11,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/mdio.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mii.h>
@@ -36,6 +37,10 @@
 #define RTL9617C_WRAP_OCP_TIMEOUT_MAX	GENMASK(31, 24)
 #define RTL9617C_WRAP_GPHY_CTRL13_OFF	0x34
 #define RTL9617C_WRAP_PATCH_DONE	BIT(12)
+
+#define RTL9617C_OCP_SRAM_ADDR		0xa436
+#define RTL9617C_OCP_SRAM_DATA		0xa438
+#define RTL9617C_VPATCH_POLL_MS		1000
 
 #define RTL9617C_VND2_PCS_EEE_ABLE	0xa5c4
 #define RTL9617C_VND2_AN_EEE_ADV	0xa5d0
@@ -192,6 +197,37 @@ static int rtl9617c_gphy_addr_to_slot(struct phy_device *phydev,
 	return phydev->mdio.addr & 0x3U;
 }
 
+static int rtl9617c_gphy_bus_modify(struct mii_bus *bus, u8 addr, u16 reg,
+				    u16 mask, u16 set)
+{
+	int val, ret;
+
+	mutex_lock(&bus->mdio_lock);
+	val = __mdiobus_read(bus, addr, reg);
+	if (val < 0)
+		ret = val;
+	else
+		ret = __mdiobus_write(bus, addr, reg, (val & ~mask) | set);
+	mutex_unlock(&bus->mdio_lock);
+
+	return ret;
+}
+
+static int rtl9617c_gphy_bus_read_paged(struct mii_bus *bus, u8 addr,
+					u16 page, u16 reg)
+{
+	int ret;
+
+	mutex_lock(&bus->mdio_lock);
+	ret = __mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, page);
+	if (ret >= 0)
+		ret = __mdiobus_read(bus, addr, reg);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
+	mutex_unlock(&bus->mdio_lock);
+
+	return ret;
+}
+
 static void rtl9617c_gphy_bus_write_paged(struct mii_bus *bus, u8 addr,
 					  u16 page, u16 reg, u16 val)
 {
@@ -200,6 +236,28 @@ static void rtl9617c_gphy_bus_write_paged(struct mii_bus *bus, u8 addr,
 	usleep_range(1000, 1200);
 	__mdiobus_write(bus, addr, reg, val);
 	mutex_unlock(&bus->mdio_lock);
+}
+
+static int rtl9617c_gphy_bus_modify_paged(struct mii_bus *bus, u8 addr,
+					  u16 page, u16 reg, u16 mask, u16 set)
+{
+	int val, ret;
+
+	mutex_lock(&bus->mdio_lock);
+	ret = __mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, page);
+	if (ret < 0)
+		goto out;
+	val = __mdiobus_read(bus, addr, reg);
+	if (val < 0) {
+		ret = val;
+		goto out;
+	}
+	ret = __mdiobus_write(bus, addr, reg, (val & ~mask) | set);
+out:
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
+	mutex_unlock(&bus->mdio_lock);
+
+	return ret;
 }
 
 static void rtl9617c_gphy_write_sram(struct phy_device *phydev, u16 addr,
@@ -344,12 +402,112 @@ static bool rtl9617c_is_rev_a(void)
 	return ((id >> 28) & 0xfU) == 0U;
 }
 
+static unsigned int
+rtl9617c_gphy_apply_voltage_patch(struct phy_device *phydev,
+				  struct mii_bus *bus, const u8 addrs[4])
+{
+	unsigned int patched = 0;
+	unsigned int i, j;
+
+	for (i = 0; i < 4; i++) {
+		u8 addr = addrs[i];
+		unsigned long deadline;
+		bool ready = false;
+		int val = 0;
+
+		/* Request MCU patch mode (OCP 0xb820 bit 4) */
+		rtl9617c_gphy_bus_modify_paged(bus, addr, 0x0b82, 16, 0,
+					       BIT(4));
+
+		/* Poll OCP 0xb800 bit 6 until MCU enters patch-ready state */
+		deadline = jiffies + msecs_to_jiffies(RTL9617C_VPATCH_POLL_MS);
+		do {
+			val = rtl9617c_gphy_bus_read_paged(bus, addr, 0x0b80,
+							   16);
+			if (val >= 0 && (val & BIT(6))) {
+				ready = true;
+				break;
+			}
+			usleep_range(1000, 1200);
+		} while (time_before(jiffies, deadline));
+
+		if (!ready) {
+			phydev_warn(phydev,
+				    "GPHY addr %u: voltage patch start timeout (0xb800=0x%04x)\n",
+				    addr, val >= 0 ? val : 0);
+			rtl9617c_gphy_bus_modify_paged(bus, addr, 0x0b82, 16,
+						       BIT(4), 0);
+			continue;
+		}
+
+		/*
+		 * Enable MCU patch RAM write mode (SRAM 0x802b=0x6701,
+		 * 0xb820=0x0090) and stream the 61-entry revB voltage patch.
+		 * Keep page 0x0a43 selected across the burst so consecutive
+		 * 0xa438 writes auto-increment SRAM addresses.
+		 */
+		mutex_lock(&bus->mdio_lock);
+		__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0x0a43);
+		__mdiobus_write(bus, addr, RTL9617C_SRAM_ADDR, 0x802b);
+		__mdiobus_write(bus, addr, RTL9617C_SRAM_DATA, 0x6701);
+		__mdiobus_write(bus, addr, RTL9617C_SRAM_ADDR, 0xb820);
+		__mdiobus_write(bus, addr, RTL9617C_SRAM_DATA, 0x0090);
+
+		for (j = 0; j < ARRAY_SIZE(rtl9617c_gphy_vpatch_rev_b); j++) {
+			u16 ocp = rtl9617c_gphy_vpatch_rev_b[j].ocp;
+			u16 val_j = rtl9617c_gphy_vpatch_rev_b[j].val;
+
+			if (ocp == RTL9617C_OCP_SRAM_ADDR)
+				__mdiobus_write(bus, addr, RTL9617C_SRAM_ADDR,
+						val_j);
+			else if (ocp == RTL9617C_OCP_SRAM_DATA)
+				__mdiobus_write(bus, addr, RTL9617C_SRAM_DATA,
+						val_j);
+		}
+		__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
+		mutex_unlock(&bus->mdio_lock);
+
+		/* Clear OCP 0xa432 (page 0x0a43 reg 17) bit 6 */
+		rtl9617c_gphy_bus_modify_paged(bus, addr, 0x0a43, 17, BIT(6),
+					       0);
+
+		/* Release MCU patch mode (OCP 0xb820 bits 4 and 7) */
+		rtl9617c_gphy_bus_modify_paged(bus, addr, 0x0b82, 16,
+					       BIT(4) | BIT(7), 0);
+
+		/* Poll OCP 0xb800 bit 6 until MCU exits patch mode */
+		ready = false;
+		deadline = jiffies + msecs_to_jiffies(RTL9617C_VPATCH_POLL_MS);
+		do {
+			val = rtl9617c_gphy_bus_read_paged(bus, addr, 0x0b80,
+							   16);
+			if (val >= 0 && !(val & BIT(6))) {
+				ready = true;
+				break;
+			}
+			usleep_range(1000, 1200);
+		} while (time_before(jiffies, deadline));
+
+		if (!ready) {
+			phydev_warn(phydev,
+				    "GPHY addr %u: voltage patch end timeout (0xb800=0x%04x)\n",
+				    addr, val >= 0 ? val : 0);
+			continue;
+		}
+
+		patched++;
+	}
+
+	return patched;
+}
+
 static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 					     const u8 addrs[4])
 {
 	const struct rtl9617c_gphy_patch_entry *tbl;
 	struct mii_bus *bus = phydev->mdio.bus;
 	void __iomem *wrap;
+	unsigned int vpatched = 0;
 	unsigned int len, i;
 	bool rev_a;
 	u32 wrap12, wrap13;
@@ -398,10 +556,30 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	       wrap + RTL9617C_WRAP_GPHY_CTRL13_OFF);
 	iounmap(wrap);
 
+	/* Wake all 4 PHYs so internal MCUs can accept the revB voltage patch */
+	for (i = 0; i < 4; i++)
+		rtl9617c_gphy_bus_modify(bus, addrs[i], MII_BMCR,
+					 BMCR_PDOWN, 0);
+
+	if (!rev_a)
+		vpatched = rtl9617c_gphy_apply_voltage_patch(phydev, bus,
+							     addrs);
+
+	/*
+	 * Power down all 4 PHYs per SDK exit sequence; each attached port's
+	 * config_init() powers itself back up while unused ports stay down.
+	 */
+	for (i = 0; i < 4; i++)
+		rtl9617c_gphy_bus_modify(bus, addrs[i], MII_BMCR,
+					 0, BMCR_PDOWN);
+
 	rtl9617c_gphy_patched = true;
 	phydev_info(phydev,
-		    "RTL9617C quad GPHY patched (%s, %u entries)\n",
-		    rev_a ? "revA" : "revB", len);
+		    "RTL9617C quad GPHY patched (%s, %u entries, ocp_timeout 0x%02lx->0xff%s%u/4)\n",
+		    rev_a ? "revA" : "revB", len,
+		    (unsigned long)((wrap12 >> 24) & 0xffU),
+		    rev_a ? ", vpatch skip " : ", vpatch ",
+		    vpatched);
 }
 
 static void rtl9617c_gphy_apply_efuse(struct phy_device *phydev, int slot)

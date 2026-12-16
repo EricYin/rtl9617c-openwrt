@@ -3690,7 +3690,7 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 		}
 	}
 	if (!port) {
-		ret = -ENODEV;
+		ret = block->command == FLOW_BLOCK_BIND ? -EOPNOTSUPP : -ENOENT;
 		goto unlock;
 	}
 

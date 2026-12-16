@@ -14,6 +14,7 @@
 #include <linux/soc/realtek/rtl9617c-bridge.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
+#include <net/flow_offload.h>
 #include <linux/rtl9617c-wifi.h>
 #include "rtl9617c_ni.h"
 
@@ -230,6 +231,13 @@ static void wifi_del(struct rtl_wifi_port *port)
 	kvfree_rcu_mightsleep(port);
 }
 
+static bool wifi_iftype_supported(const struct net_device *netdev)
+{
+	return netdev->ieee80211_ptr &&
+	       (netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
+		netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION);
+}
+
 static int wifi_event(struct notifier_block *notifier, unsigned long event,
 		      void *ptr)
 {
@@ -241,8 +249,7 @@ static int wifi_event(struct notifier_block *notifier, unsigned long event,
 
 	if (!ni || !netdev->ieee80211_ptr)
 		return NOTIFY_DONE;
-	supported = netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
-		    netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION;
+	supported = wifi_iftype_supported(netdev);
 	if (event == NETDEV_DOWN || event == NETDEV_UNREGISTER ||
 	    (event == NETDEV_UP && !supported)) {
 		port = wifi_port(netdev);
@@ -309,10 +316,14 @@ EXPORT_SYMBOL_GPL(rtl_wifi_stop);
 int rtl9617c_wifi_setup_tc(struct net_device *netdev, enum tc_setup_type type,
 			   void *data)
 {
+	struct flow_block_offload *block = data;
 	struct device *ni = READ_ONCE(wifi_ni);
 
-	if (!ni)
-		return -ENODEV;
+	if (!ni || type != TC_SETUP_FT)
+		return -EOPNOTSUPP;
+	if (block->command == FLOW_BLOCK_BIND &&
+	    !wifi_iftype_supported(netdev))
+		return -EOPNOTSUPP;
 	return rtl9617c_ni_fe_setup_tc(ni, netdev, type, data);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_wifi_setup_tc);

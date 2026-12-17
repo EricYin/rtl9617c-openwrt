@@ -1,0 +1,225 @@
+From: Aspiriniii <Aspiriniii@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:00:00 +0800
+Subject: [PATCH] mtd: spinand: fmsh: add 2 Gbit SPI NAND flashes
+
+Add support for FM25G02C, FM25G02D, FM25S02A and FM25S02BI3.
+
+FM25G02C and FM25G02D store ECC_EN in register 0x90 instead of the
+standard configuration register 0xb0. Add a chip flag and use register
+0x90 for ECC transitions, keeping all reserved bits clear when updating
+it. The two devices also have different OOB layouts and use a 3-bit ECC
+status field.
+
+FM25S02A has a single plane and treats both remaining 2-bit ECC status
+values as uncorrectable errors. FM25S02BI3 supports quad and dual output
+reads, but not quad or dual I/O reads, so use a matching operation list.
+
+Datasheet: https://www.fmsh.com/nvm/FM25G02C_ds_eng.pdf
+Datasheet: https://www.fmsh.com/nvm/FM25G02_ds_eng.pdf
+Datasheet: https://www.fmsh.com/nvm/FM25S02A_ds_eng.pdf
+Datasheet: https://www.fmsh.com/nvm/FM25S02BI3_ds_eng.pdf
+
+Signed-off-by: Aspiriniii <Aspiriniii@users.noreply.github.com>
+---
+ drivers/mtd/nand/spi/core.c   |  18 +++++-
+ drivers/mtd/nand/spi/fmsh.c   | 112 ++++++++++++++++++++++++++++++++++
+ include/linux/mtd/spinand.h   |   4 +-
+ 3 files changed, 131 insertions(+), 3 deletions(-)
+
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -196,8 +196,22 @@
+ static int spinand_ecc_enable(struct spinand_device *spinand,
+ 			      bool enable)
+ {
+-	return spinand_upd_cfg(spinand, CFG_ECC_ENABLE,
+-			       enable ? CFG_ECC_ENABLE : 0);
++	u8 cfg;
++	int ret;
++
++	if (!(spinand->flags & SPINAND_HAS_ECC_REG_90H))
++		return spinand_upd_cfg(spinand, CFG_ECC_ENABLE,
++				       enable ? CFG_ECC_ENABLE : 0);
++
++	ret = spinand_read_reg_op(spinand, REG_ECC, &cfg);
++	if (ret)
++		return ret;
++
++	if (!!(cfg & CFG_ECC_ENABLE) == enable)
++		return 0;
++
++	return spinand_write_reg_op(spinand, REG_ECC,
++				    enable ? CFG_ECC_ENABLE : 0);
+ }
+ 
+ static int spinand_cont_read_enable(struct spinand_device *spinand,
+--- a/drivers/mtd/nand/spi/fmsh.c
++++ b/drivers/mtd/nand/spi/fmsh.c
+@@ -26,6 +26,8 @@
+ 	#define FM25S01BI3_STATUS_ECC_4_6_BITFLIPS	(3 << 4)
+ 	#define FM25S01BI3_STATUS_ECC_7_8_BITFLIPS	(5 << 4)
+ 
++#define FM25S02A_STATUS_ECC_UNCOR_ERROR	(3 << 4)
++
+ #define SPINAND_MFR_FMSH		0xA1
+ 
+ static SPINAND_OP_VARIANTS(read_cache_variants,
+@@ -52,6 +54,12 @@
+ 		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 1, NULL, 0, 0));
+ 
++static SPINAND_OP_VARIANTS(fm25s02bi3_read_cache_variants,
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 1, NULL, 0, 0));
++
+ static int fm25g01b_ooblayout_ecc(struct mtd_info *mtd, int section,
+ 				  struct mtd_oob_region *region)
+ {
+@@ -180,6 +188,70 @@
+ 	return 0;
+ }
+ 
++static int fm25g02cd_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	u8 eccsr = (status & GENMASK(6, 4)) >> 4;
++
++	if (eccsr <= 4)
++		return eccsr;
++
++	if (eccsr == 7)
++		return -EBADMSG;
++
++	return -EINVAL;
++}
++
++static int fm25s02a_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	switch (status & STATUS_ECC_MASK) {
++	case STATUS_ECC_NO_BITFLIPS:
++		return 0;
++
++	case STATUS_ECC_HAS_BITFLIPS:
++		return 1;
++
++	case STATUS_ECC_UNCOR_ERROR:
++	case FM25S02A_STATUS_ECC_UNCOR_ERROR:
++		return -EBADMSG;
++	}
++
++	return -EINVAL;
++}
++
++static int fm25g02d_ooblayout_ecc(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section > 3)
++		return -ERANGE;
++
++	region->offset = section * 16 + 8;
++	region->length = 8;
++
++	return 0;
++}
++
++static int fm25g02d_ooblayout_free(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *region)
++{
++	if (section > 3)
++		return -ERANGE;
++
++	if (section) {
++		region->offset = section * 16;
++		region->length = 8;
++	} else {
++		region->offset = 2;
++		region->length = 6;
++	}
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops fm25g02d_ooblayout = {
++	.ecc = fm25g02d_ooblayout_ecc,
++	.free = fm25g02d_ooblayout_free,
++};
++
+ static const struct mtd_ooblayout_ops fm25g01b_ooblayout = {
+ 	.ecc = fm25g01b_ooblayout_ecc,
+ 	.free = fm25g01b_ooblayout_free,
+@@ -216,6 +288,26 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&fm25g01b_ooblayout,
+ 				     fm25g01b_ecc_get_status)),
++	SPINAND_INFO("FM25G02C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x92),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 41, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fm25g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT | SPINAND_HAS_ECC_REG_90H,
++		     SPINAND_ECCINFO(&fm25s01a_ooblayout,
++				     fm25g02cd_ecc_get_status)),
++	SPINAND_INFO("FM25G02D",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xF2),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 41, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fm25g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT | SPINAND_HAS_ECC_REG_90H,
++		     SPINAND_ECCINFO(&fm25g02d_ooblayout,
++				     fm25g02cd_ecc_get_status)),
+ 	SPINAND_INFO("FM25S01A",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xE4),
+ 		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
+@@ -235,6 +327,26 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&fm25s01bi3_ooblayout,
+ 				      fm25s01bi3_ecc_get_status)),
++	SPINAND_INFO("FM25S02A",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xE5),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&fm25s01a_ooblayout,
++				     fm25s02a_ecc_get_status)),
++	SPINAND_INFO("FM25S02BI3",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xD6),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 528),
++		     SPINAND_INFO_OP_VARIANTS(&fm25s02bi3_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&fm25s01bi3_ooblayout,
++				     fm25s01bi3_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops fmsh_spinand_manuf_ops = {
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -242,8 +242,9 @@
+ #define REG_BLOCK_LOCK		0xa0
+ #define BL_ALL_UNLOCKED		0x00
+ 
+-/* configuration register */
++/* configuration registers */
+ #define REG_CFG			0xb0
++#define REG_ECC			0x90
+ #define CFG_OTP_ENABLE		BIT(6)
+ #define CFG_ECC_ENABLE		BIT(4)
+ #define CFG_QUAD_ENABLE		BIT(0)
+@@ -409,6 +410,7 @@
+ #define SPINAND_HAS_PROG_PLANE_SELECT_BIT		BIT(2)
+ #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
++#define SPINAND_HAS_ECC_REG_90H				BIT(5)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure

@@ -182,6 +182,31 @@ module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644)
 MODULE_PARM_DESC(tx_multivp,
 		 "Use 4 per-CPU DMA LSO virtual ports {8,1,2,3} for TX (default 1)");
 
+bool rtl_ni_ace_coherent = true;
+module_param_named(ace_coherent, rtl_ni_ace_coherent, bool, 0644);
+MODULE_PARM_DESC(ace_coherent,
+		 "Rely on Taurus DSU ACE hardware coherency for CPU TX/RX rings (default 1)");
+
+static int rtl_ni_tx_deepq_param_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		rtl_ni_ports_deepq_apply();
+	return ret;
+}
+
+static const struct kernel_param_ops rtl_ni_tx_deepq_param_ops = {
+	.set = rtl_ni_tx_deepq_param_set,
+	.get = param_get_bool,
+};
+
+bool rtl_ni_tx_deepq = true;
+module_param_cb(tx_deepq, &rtl_ni_tx_deepq_param_ops, &rtl_ni_tx_deepq, 0644);
+MODULE_PARM_DESC(tx_deepq,
+		 "Route CPU LAN TX through L3QM LAN DeepQ (default 1)");
+
 /* BEGIN rtl-ni-tx-hdr (tests/tx-dma-layout.py extracts this region verbatim) */
 
 #define RTL_NI_ETH_HLEN			14
@@ -1314,7 +1339,7 @@ int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 	bool allow_sg = !frame->raw_payload && !prefix &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-			       (gso ? RTL_NI_TX_GSO_MAX :
+			       (gso ? rtl_ni_tx_gso_max() :
 				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	unsigned int len;
 
@@ -1378,7 +1403,7 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		       ((((ring->head + 1) & 7U) == 7U) &&
 			skb->ip_summed != CHECKSUM_PARTIAL && !gso));
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-			       (gso ? RTL_NI_TX_GSO_MAX :
+			       (gso ? rtl_ni_tx_gso_max() :
 				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	struct rtl_ni_tx_hdr hdr;
 	unsigned int len, total_len;
@@ -1445,7 +1470,11 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		memset(buf, 0, RTL_NI_DMA_HDR_LEN);
 	if (unlikely(prefix))
 		memcpy(buf + RTL_NI_DMA_HDR_LEN, frame->prefix, prefix);
-	skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix, skb->len);
+	if (!skb_is_nonlinear(skb))
+		memcpy(buf + RTL_NI_DMA_HDR_LEN + prefix, skb->data, skb->len);
+	else
+		skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix,
+			      skb->len);
 	if (unlikely(len > prefix + skb->len))
 		memset(buf + RTL_NI_DMA_HDR_LEN + prefix + skb->len, 0,
 		       len - prefix - skb->len);
@@ -1455,8 +1484,9 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	hdr.lso_para0 = lso_para0;
 	rtl_ni_tx_hdr_write(buf, &hdr, hdr_layout_oem);
 
-	dma_sync_single_for_device(dma->dev, buf_dma, total_len,
-				   DMA_TO_DEVICE);
+	if (unlikely(!READ_ONCE(rtl_ni_ace_coherent) || frame->oam))
+		dma_sync_single_for_device(dma->dev, buf_dma, total_len,
+					   DMA_TO_DEVICE);
 
 	ring->slots[ring->head].skb = NULL;
 	ring->slots[ring->head].map_type = use_tso ? RTL_NI_TX_MAP_TSO :

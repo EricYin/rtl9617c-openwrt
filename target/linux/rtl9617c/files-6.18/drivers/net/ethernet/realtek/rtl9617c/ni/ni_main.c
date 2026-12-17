@@ -387,7 +387,8 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 			}
 
 			if (ring->stopped) {
-				if (rtl_ni_dma_ring_avail(ring, 1))
+				if (rtl_ni_dma_ring_avail(ring, 1) &&
+				    rtl_ni_dma_ring_tso_avail(ring))
 					rtl_ni_wake_ring(ni, ring);
 				else
 					need_restart = true;
@@ -437,6 +438,7 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	struct rtl_ni_dma_ring *ring;
 	unsigned long flags;
 	unsigned int q;
+	u32 lso_para0 = 0;
 	int ret;
 
 	if (rtl_ni_try_tx_hook(dev, skb, frame) == 0) {
@@ -455,7 +457,8 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	else
 		q = raw_smp_processor_id() % num_rings;
 
-	ret = rtl_ni_dma_prepare_skb(skb, frame, dev ? dev->mtu : ETH_DATA_LEN);
+	ret = rtl_ni_dma_prepare_skb(skb, frame, dev ? dev->mtu : ETH_DATA_LEN,
+				     &lso_para0);
 	if (unlikely(ret)) {
 		if (dev)
 			DEV_STATS_INC(dev, tx_dropped);
@@ -466,7 +469,7 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	ring = &ni->dma.rings[q];
 	spin_lock_irqsave(&ring->lock, flags);
 	ret = rtl_ni_dma_ring_xmit(&ni->dma, ring, skb, frame,
-				   dev ? dev->mtu : ETH_DATA_LEN,
+				   dev ? dev->mtu : ETH_DATA_LEN, lso_para0,
 				   &consumed, &used_sg);
 	if (ret == -ENOSPC) {
 		rtl_ni_stop_ring(ni, ring, dev);
@@ -474,9 +477,14 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 		rtl_ni_kick_timer(ni);
 		return NETDEV_TX_BUSY;
 	}
-	if (!ret && !rtl_ni_dma_ring_avail(ring, 1)) {
-		rtl_ni_stop_ring(ni, ring, dev);
-		need_timer = true;
+	if (!ret && (!rtl_ni_dma_ring_avail(ring, 1) ||
+		     (is_gso && !rtl_ni_dma_ring_tso_avail(ring)))) {
+		rtl_ni_dma_ring_reclaim(&ni->dma, ring);
+		if (!rtl_ni_dma_ring_avail(ring, 1) ||
+		    (is_gso && !rtl_ni_dma_ring_tso_avail(ring))) {
+			rtl_ni_stop_ring(ni, ring, dev);
+			need_timer = true;
+		}
 	} else if (!ret && ring->zc_skbs) {
 		need_timer = true;
 	}
@@ -578,7 +586,8 @@ static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 			ring->stuck_long = false;
 		}
 		if (ring->stopped) {
-			if (rtl_ni_dma_ring_avail(ring, 1)) {
+			if (rtl_ni_dma_ring_avail(ring, 1) &&
+			    rtl_ni_dma_ring_tso_avail(ring)) {
 				rtl_ni_wake_ring(ni, ring);
 				any_woken = true;
 			} else {
@@ -630,7 +639,9 @@ static int rtl_ni_poll(struct napi_struct *napi, int budget)
 		if (READ_ONCE(ring->stopped) || READ_ONCE(ring->zc_skbs)) {
 			spin_lock_irqsave(&ring->lock, flags);
 			rtl_ni_dma_ring_reclaim(&ni->dma, ring);
-			if (ring->stopped && rtl_ni_dma_ring_avail(ring, 1))
+			if (ring->stopped &&
+			    rtl_ni_dma_ring_avail(ring, 1) &&
+			    rtl_ni_dma_ring_tso_avail(ring))
 				rtl_ni_wake_ring(ni, ring);
 			spin_unlock_irqrestore(&ring->lock, flags);
 		}

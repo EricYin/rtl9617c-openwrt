@@ -297,6 +297,9 @@ void rtl_oam_update_features(struct rtl9617c_ni_endpoint *endpoint)
 		dev->wanted_features =
 			(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 			wanted;
+		dev->vlan_features =
+			(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+			wanted;
 		netdev_update_features(dev);
 	}
 }

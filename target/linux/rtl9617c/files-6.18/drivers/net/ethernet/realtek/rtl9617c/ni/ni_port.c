@@ -37,9 +37,9 @@
 #define TX_HDR_HIGH			BIT(13)
 #define TX_HDR_LOW(port)		((16 << 9) | ((port) << 3) | BIT(29))
 #define GLB_RESET_QXGMII		BIT(31)
-#define XGE_COM_RX_RESET		BIT(15)
-#define XGE_COM_TX_RESET		BIT(14)
-#define XGE_COM_IFACE_RESET		BIT(13)
+#define XGE_COM_TX_RESET		BIT(15)
+#define XGE_COM_RX_RESET		BIT(14)
+#define XGE_COM_CNTR_RST		BIT(13)
 #define XGE_COM_MODE			GENMASK(6, 4)
 #define XGE_TX_2_KEEP			(~(RTL_NI_XGE_TX2_READ_THR | \
 					   RTL_NI_XGE_TX2_FIFO_AFULL))
@@ -89,11 +89,11 @@ static void rtl_ni_p6_mac_config(struct rtl9617c_ni *ni)
 	rtl_ni_write(ni, RTL_NI_XGE_MAC_CFG_TX_2,
 		     (val & XGE_TX_2_KEEP) | XGE_TX_2_INIT);
 
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_IFACE_RESET | XGE_COM_MODE,
+	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_CNTR_RST | XGE_COM_MODE,
 		   XGE_COM_RX_RESET | XGE_COM_TX_RESET);
 	usleep_range(10000, 11000);
 	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_RX_RESET | XGE_COM_TX_RESET |
-		   XGE_COM_IFACE_RESET | XGE_COM_MODE, 0);
+		   XGE_COM_CNTR_RST | XGE_COM_MODE, 0);
 
 	val = rtl_ni_read(ni, RTL_NI_XGE_MISC_CONFIG) &
 	      ~(RTL_NI_XGE_MISC_GIGE_MODE | RTL_NI_XGE_MISC_INF_SEL);
@@ -121,9 +121,11 @@ static void rtl_ni_p6_iface_select(struct rtl9617c_ni *ni)
 		     RTL_NI_XGE_MISC_INF_SGMII);
 	usleep_range(10000, 11000);
 
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, 0, XGE_COM_IFACE_RESET);
-	usleep_range(10000, 11000);
-	rtl_ni_rmw(ni, RTL_NI_XGE_MAC_CFG_COM, XGE_COM_IFACE_RESET, 0);
+	/*
+	 * Do not pulse XGE_COM_CNTR_RST (BIT 13) here: it zeroes all 43 XGE
+	 * hardware MIB counters on every link/speed change and causes 48-bit
+	 * delta underflow (256 TiB jumps).
+	 */
 	rtl_ni_rmw(ni, RTL_NI_GLB_NITX_MISC_CFG,
 		   RTL_NI_GLB_NITX_XGE6_TX_DRAIN, 0);
 }
@@ -467,8 +469,8 @@ static netdev_tx_t rtl_ni_start_xmit(struct sk_buff *skb, struct net_device *dev
 
 	/*
 	 * GSO super-packets up to rtl_ni_tx_gso_max() (65500 B with tx_sg=1,
-	 * 2032 B linear fallback with tx_sg=0) are accepted; all other frames
-	 * stay under the 1558-byte single-frame ceiling.
+	 * 16368 B single-descriptor linear TSO with tx_sg=0) are accepted; all
+	 * other frames stay under the 1558-byte single-frame ceiling.
 	 */
 	if (skb->len < ETH_HLEN ||
 	    skb->len > (skb_is_gso(skb) ? rtl_ni_tx_gso_max() :
@@ -792,7 +794,7 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 /*
  * Advertise TX offloads from the module parameters in ni_dma.c (tx_csum,
  * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=0 (default), 4 per-CPU DMA VPs
- * {8,1,2,3} use the single-descriptor linear bounce path (up to 2032 B) safely
+ * {8,1,2,3} use single-descriptor linear TX (up to 16368 B for TSO) safely
  * alongside WFO VP 9/10; when tx_sg=1, multi-descriptor SG (up to 65500 B) is
  * serialized onto ring 0 (VP 8) with the Taurus mod-8 split workaround.
  */
@@ -810,11 +812,15 @@ static unsigned int rtl_ni_tx_queue_count(void)
 
 static void rtl_ni_port_offload(struct net_device *dev)
 {
+	netdev_features_t active = rtl_ni_fix_features(dev,
+						       RTL9617C_NI_TX_OFFLOAD_FEATURES);
 	unsigned int txqs = rtl_ni_tx_queue_count();
 
 	dev->hw_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 	dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
-	dev->features |= rtl_ni_fix_features(dev, RTL9617C_NI_TX_OFFLOAD_FEATURES);
+	dev->features |= active;
+	dev->vlan_features = (dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+			     active;
 	netif_set_tso_max_size(dev, rtl_ni_tx_gso_max());
 	netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
 	netif_set_real_num_tx_queues(dev, txqs);
@@ -841,6 +847,9 @@ void rtl_ni_ports_update_features(void)
 			netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
 			dev->wanted_features =
 				(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
+				wanted;
+			dev->vlan_features =
+				(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 				wanted;
 			netdev_update_features(dev);
 		}

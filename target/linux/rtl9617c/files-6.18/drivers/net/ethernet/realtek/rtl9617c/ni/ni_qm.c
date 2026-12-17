@@ -2106,23 +2106,33 @@ void rtl_ni_qm_stop(struct rtl9617c_ni *ni)
 static bool rtl_ni_rx_csum_valid(u32 cmd, const u8 *frame, unsigned int len)
 {
 	const struct iphdr *ip;
-	unsigned int total, payload;
+	unsigned int l3_off = ETH_HLEN, total, payload, tags = 0;
 	const u8 *l4;
+	u16 proto;
 
-	if ((cmd & QM_CMD_L4_CSUM_ERR) || len < ETH_HLEN + sizeof(*ip) + 8 ||
-	    get_unaligned_be16(frame + 12) != ETH_P_IP)
+	if ((cmd & QM_CMD_L4_CSUM_ERR) || len < ETH_HLEN)
 		return false;
 
-	ip = (const struct iphdr *)(frame + ETH_HLEN);
-	if (frame[ETH_HLEN] != 0x45 || (frame[ETH_HLEN + 6] & 0x3f) ||
-	    frame[ETH_HLEN + 7])
+	proto = get_unaligned_be16(frame + 12);
+	while (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+		if (tags++ >= 2 || len < l3_off + VLAN_HLEN)
+			return false;
+		proto = get_unaligned_be16(frame + l3_off + 2);
+		l3_off += VLAN_HLEN;
+	}
+	if (proto != ETH_P_IP || len < l3_off + sizeof(*ip) + 8)
+		return false;
+
+	ip = (const struct iphdr *)(frame + l3_off);
+	if (frame[l3_off] != 0x45 || (frame[l3_off + 6] & 0x3f) ||
+	    frame[l3_off + 7])
 		return false;
 
 	total = get_unaligned_be16(&ip->tot_len);
-	if (total < sizeof(*ip) + 8 || total > len - ETH_HLEN)
+	if (total < sizeof(*ip) + 8 || total > len - l3_off)
 		return false;
 	payload = total - sizeof(*ip);
-	l4 = frame + ETH_HLEN + sizeof(*ip);
+	l4 = frame + l3_off + sizeof(*ip);
 
 	switch (ip->protocol) {
 	case IPPROTO_TCP:

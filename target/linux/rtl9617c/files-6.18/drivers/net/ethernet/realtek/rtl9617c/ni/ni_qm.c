@@ -5,6 +5,7 @@
 #include <linux/etherdevice.h>
 #include <linux/io.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -2105,10 +2106,10 @@ void rtl_ni_qm_stop(struct rtl9617c_ni *ni)
 
 static bool rtl_ni_rx_csum_valid(u32 cmd, const u8 *frame, unsigned int len)
 {
-	const struct iphdr *ip;
-	unsigned int l3_off = ETH_HLEN, total, payload, tags = 0;
+	unsigned int l3_off = ETH_HLEN, payload, tags = 0;
 	const u8 *l4;
 	u16 proto;
+	u8 l4_proto;
 
 	if ((cmd & QM_CMD_L4_CSUM_ERR) || len < ETH_HLEN)
 		return false;
@@ -2120,21 +2121,41 @@ static bool rtl_ni_rx_csum_valid(u32 cmd, const u8 *frame, unsigned int len)
 		proto = get_unaligned_be16(frame + l3_off + 2);
 		l3_off += VLAN_HLEN;
 	}
-	if (proto != ETH_P_IP || len < l3_off + sizeof(*ip) + 8)
-		return false;
 
-	ip = (const struct iphdr *)(frame + l3_off);
-	if (frame[l3_off] != 0x45 || (frame[l3_off + 6] & 0x3f) ||
-	    frame[l3_off + 7])
-		return false;
+	if (proto == ETH_P_IP) {
+		const struct iphdr *ip;
+		unsigned int total;
 
-	total = get_unaligned_be16(&ip->tot_len);
-	if (total < sizeof(*ip) + 8 || total > len - l3_off)
-		return false;
-	payload = total - sizeof(*ip);
-	l4 = frame + l3_off + sizeof(*ip);
+		if (len < l3_off + sizeof(*ip) + 8)
+			return false;
+		ip = (const struct iphdr *)(frame + l3_off);
+		if (frame[l3_off] != 0x45 || (frame[l3_off + 6] & 0x3f) ||
+		    frame[l3_off + 7])
+			return false;
+		total = get_unaligned_be16(&ip->tot_len);
+		if (total < sizeof(*ip) + 8 || total > len - l3_off)
+			return false;
+		payload = total - sizeof(*ip);
+		l4 = frame + l3_off + sizeof(*ip);
+		l4_proto = ip->protocol;
+	} else if (proto == ETH_P_IPV6) {
+		const struct ipv6hdr *ip6;
 
-	switch (ip->protocol) {
+		if (len < l3_off + sizeof(*ip6) + 8)
+			return false;
+		ip6 = (const struct ipv6hdr *)(frame + l3_off);
+		if ((frame[l3_off] >> 4) != 6)
+			return false;
+		payload = get_unaligned_be16(&ip6->payload_len);
+		if (payload < 8 || payload != len - l3_off - sizeof(*ip6))
+			return false;
+		l4 = frame + l3_off + sizeof(*ip6);
+		l4_proto = ip6->nexthdr;
+	} else {
+		return false;
+	}
+
+	switch (l4_proto) {
 	case IPPROTO_TCP:
 		return payload >= 20 && (l4[12] >> 4) >= 5 &&
 		       (l4[12] >> 4) * 4 <= payload;
@@ -2179,9 +2200,11 @@ static void rtl_ni_qm_deliver(struct rtl_ni_rxq *rxq, struct sk_buff *skb,
 		wifi = wifi_id <= RTL_NI_WIFI_IDS ?
 		       rcu_dereference(ni->wifi[wifi_id]) : NULL;
 		if (wifi && netif_running(wifi->netdev)) {
+			u16 eth_proto = get_unaligned_be16(skb->data + 12);
+
 			if (csum &&
-			    (wifi_forwarded ||
-			     get_unaligned_be16(skb->data + 12) == ETH_P_IP) &&
+			    (wifi_forwarded || eth_proto == ETH_P_IP ||
+			     eth_proto == ETH_P_IPV6) &&
 			    rtl_ni_rx_csum_valid(cmd, skb->data, skb->len))
 				skb->ip_summed = CHECKSUM_UNNECESSARY;
 			skb->dev = wifi->netdev;

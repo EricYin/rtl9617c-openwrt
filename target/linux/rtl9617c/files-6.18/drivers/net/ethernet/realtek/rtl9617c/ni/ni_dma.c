@@ -182,10 +182,17 @@ module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644)
 MODULE_PARM_DESC(tx_multivp,
 		 "Use 4 per-CPU DMA LSO virtual ports {8,1,2,3} for TX (default 1)");
 
-bool rtl_ni_ace_coherent = true;
+/*
+ * Relying on Taurus DSU ACE snooping to skip explicit CPU cache maintenance
+ * deadlocks all 4 ARM64 cores (silent WDT reset) when CPU DMA_LSO VPs
+ * {8,1,2,3} (ACE Pattern 1) run concurrently with WFO PE0 Wi-Fi uplink
+ * VPs 9/10 (non-ACE Pattern 0). Keep explicit dma_sync_* enabled by default
+ * (2.5G wired TX/RX still saturates line rate with tx_deepq=1 + 64K TSO).
+ */
+bool rtl_ni_ace_coherent;
 module_param_named(ace_coherent, rtl_ni_ace_coherent, bool, 0644);
 MODULE_PARM_DESC(ace_coherent,
-		 "Rely on Taurus DSU ACE hardware coherency for CPU TX/RX rings (default 1)");
+		 "Skip CPU cache sync on Taurus DSU ACE TX/RX rings (default 0; unsafe with WFO)");
 
 static int rtl_ni_tx_deepq_param_set(const char *val,
 				     const struct kernel_param *kp)
@@ -1484,7 +1491,7 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	hdr.lso_para0 = lso_para0;
 	rtl_ni_tx_hdr_write(buf, &hdr, hdr_layout_oem);
 
-	if (unlikely(!READ_ONCE(rtl_ni_ace_coherent) || frame->oam))
+	if (likely(!READ_ONCE(rtl_ni_ace_coherent)) || frame->oam)
 		dma_sync_single_for_device(dma->dev, buf_dma, total_len,
 					   DMA_TO_DEVICE);
 

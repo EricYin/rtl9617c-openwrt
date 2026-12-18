@@ -234,7 +234,8 @@ extern bool rtl_ni_tso;
 extern bool rtl_ni_tso_v6;
 extern bool rtl_ni_tx_sg;
 extern bool rtl_ni_tx_multivp;
-extern bool rtl_ni_ace_coherent;
+extern bool rtl_ni_ace_rx;
+extern bool rtl_ni_ace_tx;
 extern bool rtl_ni_tx_deepq;
 
 static inline unsigned int rtl_ni_tx_gso_max(void)

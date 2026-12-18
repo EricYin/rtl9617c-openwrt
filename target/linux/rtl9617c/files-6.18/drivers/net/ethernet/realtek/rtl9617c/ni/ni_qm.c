@@ -2046,7 +2046,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 				ret = -EFAULT;
 				goto err_drain;
 			}
-			if (likely(!READ_ONCE(rtl_ni_ace_coherent)))
+			if (unlikely(!READ_ONCE(rtl_ni_ace_rx)))
 				dma_sync_single_for_device(ni->dev, dma,
 							   RTL_NI_QM_BUF_SIZE - RTL_NI_QM_TAILROOM,
 							   DMA_FROM_DEVICE);
@@ -2325,7 +2325,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 	struct rtl9617c_ni *ni = rxq->ni;
 	bool csum = rtl_ni_io_read(ni, RTL_FE_CAM_DATA_AUX) & RTL_FE_CAM_AUX_L4_CSUM;
 	bool zc_en = READ_ONCE(rtl_ni_rx_zerocopy);
-	bool ace = READ_ONCE(rtl_ni_ace_coherent);
+	bool ace = READ_ONCE(rtl_ni_ace_rx);
 	u32 status_shift = rxq->id * RTL_NI_QM_VOQS;
 	u32 status;
 	int voq, count = 0;
@@ -2386,7 +2386,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 
 			page = rxq->rx_slots[slot_idx].page;
 			va = page_address(page);
-			if (likely(!ace))
+			if (unlikely(!ace))
 				dma_sync_single_for_cpu(ni->dev,
 							(dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 							64, DMA_FROM_DEVICE);
@@ -2405,7 +2405,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 
 				if (payload < 0) {
 					atomic_long_inc(&ni->rx_errors);
-					if (likely(!ace))
+					if (unlikely(!ace))
 						dma_sync_single_for_device(ni->dev,
 									   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 									   64, DMA_FROM_DEVICE);
@@ -2424,7 +2424,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			if ((cmd & QM_CMD_VALID) != QM_CMD_VALID || len < ETH_HLEN ||
 			    len > RTL_NI_QM_DATA_SIZE - hdr) {
 				atomic_long_inc(&ni->rx_errors);
-				if (likely(!ace))
+				if (unlikely(!ace))
 					dma_sync_single_for_device(ni->dev,
 								   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 								   64, DMA_FROM_DEVICE);
@@ -2433,7 +2433,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			}
 
 			sync_len = max(64U, hdr + len);
-			if (likely(!ace) && hdr + len > 64)
+			if (unlikely(!ace) && hdr + len > 64)
 				dma_sync_single_for_cpu(ni->dev,
 							(dma_addr_t)dma + RTL_NI_QM_HEADROOM + 64,
 							hdr + len - 64,
@@ -2452,7 +2452,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 									new_page,
 									true);
 						new_page = NULL;
-					} else if (likely(!ace)) {
+					} else if (unlikely(!ace)) {
 						dma_sync_single_for_device(ni->dev,
 									   new_dma,
 									   RTL_NI_QM_BUF_SIZE - RTL_NI_QM_TAILROOM,
@@ -2491,7 +2491,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 					page_pool_put_full_page(rxq->pool, new_page, true);
 					atomic_long_inc(&ni->rx_dropped);
 					atomic_long_inc(&ni->rx_drop_alloc);
-					if (likely(!ace))
+					if (unlikely(!ace))
 						dma_sync_single_for_device(ni->dev,
 									   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 									   sync_len,
@@ -2510,7 +2510,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 				atomic_long_inc(&ni->rx_dropped);
 				atomic_long_inc(&ni->rx_drop_alloc);
 			}
-			if (likely(!ace))
+			if (unlikely(!ace))
 				dma_sync_single_for_device(ni->dev,
 							   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 							   sync_len, DMA_FROM_DEVICE);

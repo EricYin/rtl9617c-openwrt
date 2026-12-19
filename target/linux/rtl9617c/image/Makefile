@@ -5,12 +5,12 @@ include $(INCLUDE_DIR)/image.mk
 define Device/Default
   PROFILES = $$(DEVICE_NAME)
   KERNEL_NAME := Image
-  KERNEL := kernel-bin | gzip
+  KERNEL := kernel-bin | libdeflate-gzip
   KERNEL_LOADADDR := 0x08000000
   KERNEL_ENTRY := 0x08000000
   DEVICE_DTS_DIR := ../dts
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
-  KERNEL_INITRAMFS = kernel-bin | gzip | \
+  KERNEL_INITRAMFS = kernel-bin | libdeflate-gzip | \
 	      fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 128k
   FILESYSTEMS := squashfs
   IMAGES := sysupgrade.itb

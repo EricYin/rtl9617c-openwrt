@@ -619,33 +619,47 @@ static bool rtl_mc_resolve(struct rtl_fe *fe, struct net_device *brdev,
 {
 	struct rtl_mc_member members[RTL_MC_MEMBERS] = {};
 	struct rtl_fe_mcast_l3 *l3 = fe->mcast_l3;
+	bool have_wired = false;
 	int i, j, n;
-
-	if (in->wifi_id || brdev->mtu > ETH_DATA_LEN)
-		return false;
 
 	n = br_rtl9617c_mc_members(brdev, key, members);
 	for (i = 0; i < n; i++) {
 		struct net_device *dev = __dev_get_by_index(dev_net(brdev),
 								 members[i].ifindex);
 		struct rtl_mc_radio_set *set;
+		struct rtl_fe_vlan vlan[2];
+		struct net_device *real;
 		struct rtl_fe_port *p;
+		u8 vlan_cnt = 0;
 		int slot;
 
-		if (!dev || is_vlan_dev(dev) || netdev_master_upper_dev_get(dev) != brdev ||
+		if (!dev || netdev_master_upper_dev_get(dev) != brdev ||
 		    !netif_running(dev) || !netif_carrier_ok(dev))
 			return false;
-		p = rtl_fe_port_find(fe, dev);
-		if (!rtl_fe_mcast_l3_port_ready(p) || p == in || dev == fe->itu_netdev)
+		real = rtl_fe_mcast_l3_unwrap_vlans(dev, vlan, &vlan_cnt);
+		p = real ? rtl_fe_port_find(fe, real) : NULL;
+		if (!rtl_fe_mcast_l3_port_ready(p) || p == in || real == fe->itu_netdev)
 			return false;
 		if (rtl_fe_mcast_can_replicate(p)) {
 			if (!rtl_fe_is_lan_dest(p->source) ||
 			    !is_zero_ether_addr(members[i].addr))
 				return false;
+			/* A bridge can have an idle AP and an entirely wired
+			 * group. Preserve the common wired egress tag stack.
+			 */
+			if (have_wired &&
+			    !rtl_fe_mcast_l3_vlans_equal(eg->vlan, eg->vlan_cnt,
+							 vlan, vlan_cnt))
+				return false;
+			memcpy(eg->vlan, vlan, sizeof(eg->vlan));
+			eg->vlan_cnt = vlan_cnt;
+			have_wired = true;
 			rtl_fe_mcast_l3_port_set(eg->ports, p->source);
 			eg->first_port = p;
 			continue;
 		}
+		if (vlan_cnt)
+			return false;
 		slot = rtl_mc_peer_slot(fe, p, members[i].addr);
 		if (slot < 0 || !l3->radio[slot].update)
 			return false;
@@ -663,6 +677,11 @@ static bool rtl_mc_resolve(struct rtl_fe *fe, struct net_device *brdev,
 		if (!eg->first_port)
 			eg->first_port = p;
 	}
+	/* The same L3 rewrite applies to every MCE member. PE1 only
+	 * accepts untagged frames, regardless of the MDB iteration order.
+	 */
+	if (eg->radios && (eg->vlan_cnt || in->wifi_id || brdev->mtu > ETH_DATA_LEN))
+		return false;
 	return n > 0 && eg->first_port;
 }
 

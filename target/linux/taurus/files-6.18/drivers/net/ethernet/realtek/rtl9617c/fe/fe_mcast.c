@@ -14,8 +14,8 @@
  * The MCE entry payload is the 64-bit bitmap of ARB MC FIB indices that
  * belong to the group: aal_hw_mcgid_free @ .text+0x4fb10 reads the entry,
  * walks 1 << i for i < 0x40, deletes every member entry and only then
- * deletes the MCE index.  The reverse order is mandatory; deleting the
- * MCE first would leave dangling member entries behind.
+ * deletes the MCE index.  Detach the bitmap before clearing the members
+ * and keep the index reserved until all members are released.
  *
  * The 76-bit ARB MC FIB field layout across all three words has been decoded
  * from ca-ne.ko (aal_arb_mc_fib_set @ 0x3ff80, _aal_arb_mc_fib_action_add @
@@ -193,22 +193,6 @@ static int rtl_fe_mcast_fib_delete(struct rtl_fe *fe, unsigned int index)
 	return 0;
 }
 
-static int rtl_fe_mcast_mce_delete(struct rtl_fe *fe, unsigned int index)
-{
-	static const u32 zero[RTL_FE_MCAST_MCE_WORDS];
-	struct rtl_fe_mce *mce = &fe->mcast->mce[index];
-	int ret;
-
-	ret = rtl_fe_mcast_write_verify(fe, RTL_FE_MCE_CMD, RTL_FE_MCE_DATA0,
-					index, RTL_FE_MCE_ENTRIES - 1,
-					zero, RTL_FE_MCAST_MCE_WORDS);
-	if (ret)
-		return ret;
-	mce->used = false;
-	mce->mcgid = RTL_FE_MCAST_NONE;
-	return 0;
-}
-
 static u64 rtl_fe_mcast_members(const struct rtl_fe_mcast *m, u16 mcgid)
 {
 	u64 members = 0;
@@ -282,53 +266,61 @@ static int rtl_fe_mcast_alloc_locked(struct rtl_fe *fe, u16 *mcgid)
 	return 0;
 }
 
-/* Reverse-order teardown of one hardware binding: every ARB MC FIB member
- * first, then the MCE index, then cur/prev = 0xffff.  The member list is
- * read back from the hardware MCE entry instead of trusting software state,
- * exactly like the OEM free path.  A partially completed teardown is
- * idempotent: slots that were already released are skipped.
+/* Detach before releasing any member. On a failed write, keep the
+ * binding and remaining slots reserved for a later clear or free.
  */
+static int rtl_fe_mcast_group_clear(struct rtl_fe *fe, u16 mcgid)
+{
+	struct rtl_fe_mcast *m = fe->mcast;
+	u16 index = m->mcgid[mcgid].hw_index;
+	unsigned int i;
+	int ret;
+
+	m->mcgid[mcgid].hw_programmed = false;
+	if (index == RTL_FE_MCAST_NONE)
+		return 0;
+	if (!m->mce[index].used || m->mce[index].mcgid != mcgid)
+		return -EIO;
+	ret = rtl_fe_mcast_mce_write_members(fe, index, 0);
+	if (ret)
+		return ret;
+	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
+		if (!m->fib[i].used || m->fib[i].mcgid != mcgid)
+			continue;
+		ret = rtl_fe_mcast_fib_delete(fe, i);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int rtl_fe_mcast_binding_free(struct rtl_fe *fe, u16 mcgid,
 				     unsigned int index)
 {
+	struct rtl_fe_mcast *m = fe->mcast;
 	u32 entry[RTL_FE_MCAST_MCE_WORDS];
 	u64 members;
 	unsigned int i;
-	int ret, err = 0;
+	int ret;
 
+	m->mcgid[mcgid].hw_programmed = false;
 	ret = rtl_fe_mcast_mce_read(fe, index, entry);
 	if (ret)
 		return ret;
 	members = (u64)entry[0] | ((u64)entry[1] << RTL_FE_MCAST_WORD_BITS);
+	for (i = 0; i < RTL_FE_MCAST_FIBS; i++)
+		if ((members & BIT_ULL(i)) && m->fib[i].used &&
+		    m->fib[i].mcgid != mcgid)
+			return -EIO;
 
-	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
-		bool owned = fe->mcast->fib[i].used &&
-			     fe->mcast->fib[i].mcgid == mcgid;
-		bool listed = !!(members & BIT_ULL(i));
-
-		if (!owned) {
-			/* A listed bit whose slot is still allocated belongs to
-			 * another group: the software and hardware views have
-			 * diverged.  A listed bit whose slot is already free was
-			 * cleaned up by an earlier interrupted free().
-			 */
-			if (listed && fe->mcast->fib[i].used)
-				err = -EIO;
-			continue;
-		}
-		ret = rtl_fe_mcast_fib_delete(fe, i);
-		if (ret && !err)
-			err = ret;
-	}
-	ret = rtl_fe_mcast_mce_delete(fe, index);
-	if (ret && !err)
-		err = ret;
-	if (!err) {
-		fe->mcast->mcgid[mcgid].prev_index = RTL_FE_MCAST_NONE;
-		fe->mcast->mcgid[mcgid].hw_index = RTL_FE_MCAST_NONE;
-		fe->mcast->mcgid[mcgid].hw_programmed = false;
-	}
-	return err;
+	ret = rtl_fe_mcast_group_clear(fe, mcgid);
+	if (ret)
+		return ret;
+	m->mce[index].used = false;
+	m->mce[index].mcgid = RTL_FE_MCAST_NONE;
+	m->mcgid[mcgid].prev_index = RTL_FE_MCAST_NONE;
+	m->mcgid[mcgid].hw_index = RTL_FE_MCAST_NONE;
+	return 0;
 }
 
 static int rtl_fe_mcast_free_locked(struct rtl_fe *fe, u16 mcgid)
@@ -341,18 +333,15 @@ static int rtl_fe_mcast_free_locked(struct rtl_fe *fe, u16 mcgid)
 	entry = &fe->mcast->mcgid[mcgid];
 	if (!entry->users)
 		return -EINVAL;
-	if (--entry->users)
-		return 0;
-	if (entry->hw_index != RTL_FE_MCAST_NONE) {
+	if (entry->users == 1 && entry->hw_index != RTL_FE_MCAST_NONE) {
 		ret = rtl_fe_mcast_binding_free(fe, mcgid, entry->hw_index);
-		if (ret) {
-			/* Keep the reference so the caller can retry. */
-			entry->users = 1;
+		if (ret)
 			return ret;
-		}
 	}
-	__clear_bit(mcgid, fe->mcast->mcgids);
-	entry->hw_programmed = false;
+	if (!--entry->users) {
+		entry->hw_programmed = false;
+		__clear_bit(mcgid, fe->mcast->mcgids);
+	}
 	return 0;
 }
 
@@ -365,29 +354,6 @@ rtl_fe_mcast_mask_weight(const u8 ports[RTL_FE_MCAST_MASK_BYTES])
 		if (rtl_fe_mcast_port_test(ports, port))
 			weight++;
 	return weight;
-}
-
-/* Abort path for a failed program: the MCE entry is detached and every
- * member slot owned by the group is released.  The binding itself stays
- * allocated so the caller can retry.
- */
-static void rtl_fe_mcast_group_clear(struct rtl_fe *fe, u16 mcgid)
-{
-	struct rtl_fe_mcast *m = fe->mcast;
-	unsigned int i;
-
-	m->mcgid[mcgid].hw_programmed = false;
-	if (m->mcgid[mcgid].hw_index != RTL_FE_MCAST_NONE)
-		rtl_fe_mcast_mce_write_members(fe, m->mcgid[mcgid].hw_index, 0);
-	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
-		if (!m->fib[i].used || m->fib[i].mcgid != mcgid)
-			continue;
-		if (rtl_fe_mcast_fib_delete(fe, i)) {
-			m->fib[i].used = false;
-			m->fib[i].mcgid = RTL_FE_MCAST_NONE;
-			m->fib[i].port = RTL_FE_MCAST_PORT_NONE;
-		}
-	}
 }
 
 static void rtl_fe_mcast_fib_encode_port(unsigned int port,
@@ -406,7 +372,6 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 	struct rtl_fe_mcgid *entry;
 	unsigned int i, index, used_by_others = 0;
 	u32 port_words[RTL_FE_MCAST_FIB_WORDS];
-	u64 members;
 	int ret;
 
 	if (mcgid >= RTL_FE_MCAST_MCGIDS || !test_bit(mcgid, m->mcgids))
@@ -433,16 +398,8 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 		entry->hw_index = index;
 	}
 
-	members = rtl_fe_mcast_members(m, mcgid);
-	if (members) {
-		ret = rtl_fe_mcast_mce_write_members(fe, entry->hw_index, 0);
-		if (ret)
-			return ret;
-	}
-	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
-		if (!m->fib[i].used || m->fib[i].mcgid != mcgid)
-			continue;
-		ret = rtl_fe_mcast_fib_delete(fe, i);
+	if (rtl_fe_mcast_members(m, mcgid)) {
+		ret = rtl_fe_mcast_group_clear(fe, mcgid);
 		if (ret)
 			return ret;
 	}

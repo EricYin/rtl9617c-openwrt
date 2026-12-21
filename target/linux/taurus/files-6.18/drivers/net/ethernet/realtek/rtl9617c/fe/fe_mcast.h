@@ -137,6 +137,8 @@ struct rtl_fe_mcast_group {
 
 struct rtl_fe_mcast {
 	DECLARE_BITMAP(mcgids, RTL_FE_MCAST_MCGIDS);
+	DECLARE_BITMAP(pending_free, RTL_FE_MCAST_MCGIDS);
+	u16 free_cursor;
 	struct rtl_fe_mcgid mcgid[RTL_FE_MCAST_MCGIDS];
 	struct rtl_fe_mce mce[RTL_FE_MCAST_MCES];
 	struct rtl_fe_fib fib[RTL_FE_MCAST_FIBS];
@@ -152,6 +154,8 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe);
 void rtl_fe_mcast_exit(struct rtl_fe *fe);
 int rtl_fe_mcast_alloc(struct rtl_fe *fe, u16 *mcgid);
 int rtl_fe_mcast_free(struct rtl_fe *fe, u16 mcgid);
+void rtl_fe_mcast_release_unbound(struct rtl_fe *fe, u16 mcgid);
+int rtl_fe_mcast_retry_unbound(struct rtl_fe *fe);
 int rtl_fe_mcast_program(struct rtl_fe *fe, u16 mcgid,
 			 const u8 ports[RTL_FE_MCAST_MASK_BYTES],
 			 const u32 *words);

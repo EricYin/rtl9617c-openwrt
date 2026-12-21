@@ -2755,6 +2755,16 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	if (flow->published)
 		WRITE_ONCE(flow->published, false);
 
+	/* A failed group release retains the reference for cleanup_work.
+	 * Do not recycle the channel until the hardware hash is gone.
+	 */
+	if (flow->mcast_mcgid != RTL_FE_MCAST_NONE) {
+		ret = rtl_fe_mcast_free(fe, flow->mcast_mcgid);
+		if (ret)
+			goto retry;
+		flow->mcast_mcgid = RTL_FE_MCAST_NONE;
+	}
+
 	if (flow->tunnel_owned || flow->l2tp_alt_sport) {
 		ret = rtl_fe_tunnel_teardown(fe, flow);
 		if (ret)
@@ -2808,9 +2818,11 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	return 0;
 
 retry:
+	if (flow->mcast_l3)
+		rtl_fe_mcast_l3_revoke(fe, flow);
 	if (list_empty(&flow->retry))
 		list_add_tail(&flow->retry, &fe->retries);
-	mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	return ret;
 }
 
@@ -2819,9 +2831,10 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 	struct rtl_fe *fe = container_of(to_delayed_work(work), struct rtl_fe,
 					 cleanup_work);
 	struct rtl_fe_flow *flow, *next;
-	int ret, error = 0;
+	int ret, error;
 
 	mutex_lock(&fe->lock);
+	error = rtl_fe_mcast_retry_unbound(fe);
 	list_for_each_entry_safe(flow, next, &fe->retries, retry) {
 		ret = rtl_fe_delete(fe, flow);
 		if (ret)
@@ -3407,6 +3420,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	u16 crc16;
 	int ret;
 
+	if (out)
+		*out = NULL;
 	if (port->retired)
 		return -ENODEV;
 	if (!rtl_fe_port_ready(data->input) || !rtl_fe_port_ready(data->output))
@@ -3673,8 +3688,16 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	return 0;
 
 rollback:
-	if (rtl_fe_delete(fe, flow))
+	if (rtl_fe_delete(fe, flow)) {
 		fe->error = ret;
+		/* A published L3 multicast hash still needs its replication
+		 * group. The caller attaches it to this pending deletion
+		 * before dropping fe->lock.
+		 */
+		if (out && data->action.mcast && data->kind != RTL_FE_RULE_BRIDGE &&
+		    flow->published)
+			*out = flow;
+	}
 	return ret;
 }
 
@@ -5250,6 +5273,7 @@ stop_mcast_l3:
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
+	cancel_delayed_work_sync(&fe->cleanup_work);
 	rtl_fe_cls_exit(fe);
 	rtl_fe_napt6_exit(fe);
 	rtl_fe_tunnel_exit(fe);

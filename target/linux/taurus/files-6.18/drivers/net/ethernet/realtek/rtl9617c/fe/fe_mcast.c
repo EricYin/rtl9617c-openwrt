@@ -338,6 +338,7 @@ static int rtl_fe_mcast_free_locked(struct rtl_fe *fe, u16 mcgid)
 		if (ret)
 			return ret;
 	}
+	__clear_bit(mcgid, fe->mcast->pending_free);
 	if (!--entry->users) {
 		entry->hw_programmed = false;
 		__clear_bit(mcgid, fe->mcast->mcgids);
@@ -877,6 +878,62 @@ int rtl_fe_mcast_free(struct rtl_fe *fe, u16 mcgid)
 	return ret;
 }
 
+/* Called when a failed install or a departing MDB group drops its
+ * last reference. No flow or MDB entry is left to retry the release.
+ */
+static void rtl_fe_mcast_release_locked(struct rtl_fe *fe, u16 mcgid)
+{
+	struct rtl_fe_mcast *m = fe->mcast;
+	int ret;
+
+	ret = rtl_fe_mcast_free_locked(fe, mcgid);
+	if (!ret)
+		return;
+	if (mcgid < RTL_FE_MCAST_MCGIDS && m->mcgid[mcgid].users) {
+		__set_bit(mcgid, m->pending_free);
+		queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	}
+	dev_warn_ratelimited(fe->dev, "multicast group %u release failed: %d\n",
+			     mcgid, ret);
+}
+
+void rtl_fe_mcast_release_unbound(struct rtl_fe *fe, u16 mcgid)
+{
+	mutex_lock(&fe->mcast->lock);
+	rtl_fe_mcast_release_locked(fe, mcgid);
+	mutex_unlock(&fe->mcast->lock);
+}
+
+int rtl_fe_mcast_retry_unbound(struct rtl_fe *fe)
+{
+	struct rtl_fe_mcast *m = fe->mcast;
+	unsigned int id;
+	int ret = 0;
+
+	if (!m)
+		return 0;
+	mutex_lock(&m->lock);
+	for (;;) {
+		id = find_next_bit(m->pending_free, RTL_FE_MCAST_MCGIDS,
+				   m->free_cursor);
+		if (id == RTL_FE_MCAST_MCGIDS && m->free_cursor)
+			id = find_first_bit(m->pending_free, RTL_FE_MCAST_MCGIDS);
+		if (id == RTL_FE_MCAST_MCGIDS)
+			break;
+		ret = rtl_fe_mcast_free_locked(fe, id);
+		if (ret) {
+			/* Limit time spent on a busy table. Start with the
+			 * next ID so one bad entry cannot stall the rest.
+			 */
+			m->free_cursor = (id + 1) % RTL_FE_MCAST_MCGIDS;
+			queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
+			break;
+		}
+	}
+	mutex_unlock(&m->lock);
+	return ret;
+}
+
 int rtl_fe_mcast_program(struct rtl_fe *fe, u16 mcgid,
 			 const u8 ports[RTL_FE_MCAST_MASK_BYTES],
 			 const u32 *words)
@@ -1193,16 +1250,7 @@ static bool rtl_fe_mcast_mask_empty(const u8 ports[RTL_FE_MCAST_MASK_BYTES])
 static void rtl_fe_mcast_group_release(struct rtl_fe *fe,
 				       struct rtl_fe_mcast_group *group)
 {
-	int ret;
-
-	ret = rtl_fe_mcast_free_locked(fe, group->mcgid);
-	if (ret)
-		dev_warn(fe->dev,
-			 "mcast: MDB br=%d %pM vid %u release failed: %d\n",
-			 group->br_ifindex, group->addr, group->vid, ret);
-	dev_dbg(fe->dev, "mcast: MDB br=%d %pM vid %u -> MCGID %u released\n",
-		group->br_ifindex, group->addr, group->vid,
-		group->mcgid);
+	rtl_fe_mcast_release_locked(fe, group->mcgid);
 	rtl_fe_mcast_members_release(group);
 	list_del(&group->list);
 	kfree(group);

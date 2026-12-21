@@ -579,15 +579,9 @@ int rtl_fe_mcast_l3_radio(struct rtl_fe *fe, unsigned int slot,
 				continue;
 			channel = meta->channel;
 			ret = rtl_fe_delete(fe, flow);
-			if (ret) {
-				/* Stop calling the departing provider even if FE
-				 * needs to retry removing the hardware hash.
-				 */
-				rtl_mc_withdraw(l3, channel, BIT(slot));
-				meta->radios &= ~BIT(slot);
+			if (ret)
 				dev_warn(fe->dev, "WFO channel %u teardown pending (%d)\n",
 					 channel, ret);
-			}
 		}
 	}
 	l3->radio[slot].ctx = update ? ctx : NULL;
@@ -895,7 +889,7 @@ static bool rtl_fe_mcast_l3_known(struct rtl_fe *fe,
 	list_for_each_entry(flow, &fe->mcast_l3_flows, mcast_l3_list) {
 		struct rtl_fe_mcast_l3_meta *meta = flow->mcast_l3_meta;
 
-		if (!meta || flow->deleting)
+		if (!meta || (flow->deleting && !flow->published))
 			continue;
 		if (meta->family == pkt->family &&
 		    meta->proto == pkt->proto &&
@@ -1064,14 +1058,10 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	if (ret)
 		goto fail_group;
 
-	flow = NULL;
 	ret = rtl_fe_install(in_port, &data, 0, &flow);
-	if (ret)
+	if (!flow)
 		goto fail_group;
 
-	meta->route = r;
-	meta->mfc = r->mfc;
-	mr_cache_hold(meta->mfc);
 	meta->family = pkt->family;
 	meta->proto = pkt->proto;
 	meta->sport = pkt->sport;
@@ -1097,7 +1087,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	flow->mcast_mcgid = mcgid;
 	flow->mcast_hw_index = hw_index;
 	flow->mcast_l3_meta = meta;
-	if (flow->counted) {
+	if (!ret && flow->counted) {
 		u32 words[RTL_FE_COUNTER_WORDS];
 
 		if (!rtl_fe_counter_read(fe, flow->counter, words)) {
@@ -1107,13 +1097,24 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	}
 	list_add_tail(&flow->mcast_l3_list, &fe->mcast_l3_flows);
 
+	if (ret) {
+		/* The failed install is still published. Leave the group and
+		 * channel with the retry list, without charging the MFC.
+		 */
+		rtl_fe_mcast_l3_revoke(fe, flow);
+		l3->rejects++;
+		return ret;
+	}
+	meta->route = r;
+	meta->mfc = r->mfc;
+	mr_cache_hold(meta->mfc);
 	r->offload_flows++;
 	r->mfc->mfc_flags |= MFC_OFFLOAD;
 	l3->learned++;
 	return 0;
 
 fail_group:
-	rtl_fe_mcast_free(fe, mcgid);
+	rtl_fe_mcast_release_unbound(fe, mcgid);
 fail_meta:
 	if (meta->channel < RTL_MC_CHANNELS) {
 		rtl_mc_withdraw(l3, meta->channel, meta->radios);
@@ -1188,7 +1189,10 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 	bool fe_hit;
 	u8 in_vlan_cnt = 0;
 
-	if (flow->deleting || !meta || !meta->route || flush ||
+	/* cleanup_work owns pending deletes, including published hashes. */
+	if (flow->deleting)
+		return;
+	if (!meta || !meta->route || flush ||
 	    !rtl_fe_mcast_hw_enabled() || !fe->enabled ||
 	    flow->input->retired || flow->output->retired ||
 	    (meta->pon_gem &&
@@ -1585,23 +1589,32 @@ void rtl_fe_mcast_l3_invalidate(struct rtl_fe *fe, bool flush)
 	rtl_fe_mcast_l3_invalidate_l3(fe->mcast_l3, flush);
 }
 
+/* A delayed hardware delete must not keep either radio transmitting.
+ * Retain the slot and tuple until cleanup completes. Clear the mask so
+ * retries never call a replacement provider for the old reservation.
+ */
+void rtl_fe_mcast_l3_revoke(struct rtl_fe *fe, struct rtl_fe_flow *flow)
+{
+	struct rtl_fe_mcast_l3_meta *meta = flow->mcast_l3_meta;
+
+	if (!meta || !meta->radios || !fe->mcast_l3)
+		return;
+	rtl_mc_withdraw(fe->mcast_l3, meta->channel, meta->radios);
+	meta->radios = 0;
+}
+
 /* Called under fe->lock from rtl_fe_delete(). */
 void rtl_fe_mcast_l3_flow_removed(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 {
 	struct rtl_fe_mcast_l3_meta *meta = flow->mcast_l3_meta;
 
 	if (meta && meta->channel < RTL_MC_CHANNELS && fe->mcast_l3) {
-		rtl_mc_withdraw(fe->mcast_l3, meta->channel, meta->radios);
+		rtl_fe_mcast_l3_revoke(fe, flow);
 		__clear_bit(meta->channel, fe->mcast_l3->channels);
 	}
 	flow->mcast_l3_meta = NULL;
 	flow->mcast_l3 = false;
 	list_del_init(&flow->mcast_l3_list);
-
-	if (flow->mcast_mcgid != RTL_FE_MCAST_NONE) {
-		rtl_fe_mcast_free(fe, flow->mcast_mcgid);
-		flow->mcast_mcgid = RTL_FE_MCAST_NONE;
-	}
 
 	if (!meta)
 		return;
@@ -1670,7 +1683,7 @@ static int rtl_fe_mcast_l3_show(struct seq_file *s, void *unused)
 		struct rtl_fe_mcast_l3_meta *meta = flow->mcast_l3_meta;
 		struct net_device *indev, *outdev;
 
-		if (!meta)
+		if (!meta || flow->deleting)
 			continue;
 		indev = __dev_get_by_index(&init_net, meta->in_ifindex);
 		outdev = __dev_get_by_index(&init_net, meta->out_ifindex);
@@ -1839,7 +1852,12 @@ void rtl_fe_mcast_l3_stop(struct rtl_fe_mcast_l3 *l3)
 
 		if (meta)
 			meta->route = NULL;
-		rtl_fe_delete(fe, flow);
+		if (rtl_fe_delete(fe, flow)) {
+			/* cleanup_work retains the hash and MCGID. No retry
+			 * after L3 shutdown needs a route or a radio callback.
+			 */
+			rtl_fe_mcast_l3_flow_removed(fe, flow);
+		}
 	}
 	list_for_each_entry_safe(ev, enext, &l3->events, list) {
 		list_del(&ev->list);

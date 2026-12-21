@@ -350,6 +350,7 @@ struct rtl9617c_ni {
 	spinlock_t tx_lock;
 	spinlock_t rx_lock;
 	struct mutex lock;
+	struct mutex wifi_radio_lock;
 	struct mutex wifi_reset_lock;
 	unsigned int users;
 	bool engine_started;

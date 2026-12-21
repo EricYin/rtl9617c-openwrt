@@ -3581,8 +3581,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->mirror_flow = data->action.mirror;
 	flow->deep_queue = !data->action.mcast &&
 			   (data->action.deep_queue || data->action.gem_set);
+	/* Replication selects the radio per MCE member, not per flow. */
 	if (!data->action.vxlan_sport_en &&
-	    (data->input->wifi_id || data->output->wifi_id)) {
+	    (data->input->wifi_id || (data->output->wifi_id && !data->action.mcast))) {
 		data->action.mdata_byte_vld = 1;
 		data->action.mdata_byte = data->output->wifi_id;
 	}
@@ -4108,7 +4109,7 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	if (destination)
 		peer->destination = destination;
 	list_for_each_entry(flow, &fe->flows, list) {
-		if (!flow->installed || flow->deleting || flow->output != port ||
+		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
 		    (!rtl_fe_wifi_client(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;

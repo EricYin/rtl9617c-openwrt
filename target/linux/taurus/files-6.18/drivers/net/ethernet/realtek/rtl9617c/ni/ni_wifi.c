@@ -8,6 +8,7 @@
 
 #include "ni.h"
 #include "fe/fe_priv.h"
+#include "fe/fe_mcast_l3.h"
 #include "rtl9617c-wifi-format.h"
 
 #define RTL_WIFI_UPLINK_DMA_BYTES	(RTL_NI_WIFI_UPLINK_ENTRIES * \
@@ -159,6 +160,50 @@ int rtl9617c_ni_wifi_lookup(struct device *dev, struct sk_buff *skb,
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_lookup);
 
+#if IS_ENABLED(CONFIG_RTL9617C_FE)
+int rtl9617c_ni_mc_register_channels(struct device *dev, unsigned int slot,
+				     rtl_mc_update_t update, void *ctx)
+{
+	struct rtl9617c_ni *ni;
+	struct rtl_ni_wifi_radio *radio;
+	int ret = -ENODEV;
+
+	if (!dev)
+		return -EINVAL;
+	ni = dev_get_drvdata(dev);
+	if (!ni || !update || !ctx || slot >= RTL_NI_WIFI_RADIOS)
+		return -ENODEV;
+
+	/* Serialize the active check and callback publication with detach.
+	 * Never nest ni->lock and fe->lock.
+	 */
+	mutex_lock(&ni->wifi_radio_lock);
+	radio = &ni->wifi_radio[slot];
+	if (READ_ONCE(radio->active) && radio->cpu == 4 + slot)
+		ret = rtl_fe_mcast_l3_radio(ni->fe, slot, update, ctx);
+	mutex_unlock(&ni->wifi_radio_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_mc_register_channels);
+
+void rtl9617c_ni_mc_unregister_channels(struct device *dev, unsigned int slot,
+					void *ctx)
+{
+	struct rtl9617c_ni *ni;
+
+	if (!dev || !ctx)
+		return;
+	ni = dev_get_drvdata(dev);
+	if (!ni || slot >= RTL_NI_WIFI_RADIOS)
+		return;
+
+	mutex_lock(&ni->wifi_radio_lock);
+	rtl_fe_mcast_l3_radio(ni->fe, slot, NULL, ctx);
+	mutex_unlock(&ni->wifi_radio_lock);
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_mc_unregister_channels);
+#endif
+
 int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 				  struct rtl9617c_wifi_radio_info *info)
 {
@@ -182,6 +227,7 @@ int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 	if (ret)
 		return ret;
 
+	mutex_lock(&ni->wifi_radio_lock);
 	mutex_lock(&ni->lock);
 	radio = &ni->wifi_radio[slot];
 	if (radio->active) {
@@ -216,19 +262,21 @@ int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 	radio->uplink = uplink;
 	radio->uplink_dma = uplink_dma;
 	radio->vp = vp;
-	radio->active = true;
+	WRITE_ONCE(radio->active, true);
 
 	info->vp = vp;
 	info->uplink_dma = uplink_dma;
 	info->vp_read = rtl_ni_dma_wifi_vp_reg_read(ni, vp) &
 			(RTL_NI_WIFI_UPLINK_ENTRIES - 1);
 	mutex_unlock(&ni->lock);
+	mutex_unlock(&ni->wifi_radio_lock);
 	return 0;
 
 err_qm:
 	rtl_ni_qm_wifi_radio_detach(ni, slot);
 err_unlock:
 	mutex_unlock(&ni->lock);
+	mutex_unlock(&ni->wifi_radio_lock);
 	rtl_ni_engine_put(ni);
 	return ret;
 }
@@ -246,6 +294,7 @@ void rtl9617c_ni_wifi_radio_detach(struct device *dev, unsigned int slot)
 	if (!ni || slot >= RTL_NI_WIFI_RADIOS)
 		return;
 
+	mutex_lock(&ni->wifi_radio_lock);
 	mutex_lock(&ni->lock);
 	radio = &ni->wifi_radio[slot];
 	if (radio->active) {
@@ -257,10 +306,15 @@ void rtl9617c_ni_wifi_radio_detach(struct device *dev, unsigned int slot)
 		radio->uplink = NULL;
 		radio->uplink_dma = 0;
 		radio->vp = 0;
-		radio->active = false;
+		WRITE_ONCE(radio->active, false);
 		was_active = true;
 	}
 	mutex_unlock(&ni->lock);
+#if IS_ENABLED(CONFIG_RTL9617C_FE)
+	/* Keep the slot unavailable until any stale provider is gone. */
+	rtl_fe_mcast_l3_radio(ni->fe, slot, NULL, NULL);
+#endif
+	mutex_unlock(&ni->wifi_radio_lock);
 
 	if (was_active)
 		rtl_ni_engine_put(ni);

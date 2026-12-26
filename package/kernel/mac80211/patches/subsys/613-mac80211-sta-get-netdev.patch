@@ -1,3 +1,10 @@
+Subject: [PATCH] mac80211: export ieee80211_sta_get_netdev() and RCU-protect AP_VLAN list
+
+Convert sdata->bss->vlans mutations to RCU list helpers and export
+ieee80211_sta_get_netdev() so drivers (such as rtw89 WFO 4-addr offload)
+can resolve a station's AP_VLAN net_device even during drv_sta_set_4addr(),
+which runs before ieee80211_change_station() updates sta->sdata.
+
 diff --git a/include/net/mac80211.h b/include/net/mac80211.h
 index a8f7c1a..7aa1628 100644
 --- a/include/net/mac80211.h

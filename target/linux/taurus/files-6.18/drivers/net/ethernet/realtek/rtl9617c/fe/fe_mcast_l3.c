@@ -898,6 +898,30 @@ static bool rtl_fe_mcast_l3_resolve_egress(struct rtl_fe_mcast_l3 *l3,
 	}
 }
 
+static bool rtl_fe_mcast_l3_is_ipmr_parent(struct rtl_fe_mcast_l3 *l3,
+					   int br_ifindex,
+					   const struct rtl_mc_key *key)
+{
+	struct rtl_fe_mcast_l3_route *r;
+	__be32 src4, dst4;
+
+	if (!l3 || !atomic_read(&l3->route_count))
+		return false;
+
+	src4 = htonl(key->source);
+	dst4 = htonl(key->group);
+	list_for_each_entry(r, &l3->routes, list) {
+		if (r->family != RTNL_FAMILY_IPMR)
+			continue;
+		if (!rtl_fe_mcast_l3_addr_match(r, RTNL_FAMILY_IPMR,
+						src4, dst4, NULL, NULL))
+			continue;
+		if (rtl_fe_mcast_l3_in_vif_match(l3, r, br_ifindex))
+			return true;
+	}
+	return false;
+}
+
 static bool rtl_fe_mcast_l3_resolve_l2_bridge(struct rtl_fe *fe,
 					      struct net_device *brdev,
 					      struct net_device *in_dev,
@@ -914,6 +938,8 @@ static bool rtl_fe_mcast_l3_resolve_l2_bridge(struct rtl_fe *fe,
 		return false;
 	if (!netif_is_bridge_master(brdev) || !netif_running(brdev) ||
 	    br_vlan_enabled(brdev) || !br_multicast_enabled(brdev))
+		return false;
+	if (rtl_fe_mcast_l3_is_ipmr_parent(fe->mcast_l3, brdev->ifindex, key))
 		return false;
 	if (in_port->wifi_id)
 		return false;
@@ -1319,14 +1345,14 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 		struct net_device *brdev = __dev_get_by_index(&init_net,
 							      meta->out_ifindex);
 
-		if (fe_hit)
-			br_fdb_refresh_offload(in_dev, meta->src_mac, 0, true);
 		if (!rtl_fe_mcast_l3_resolve_l2_bridge(fe, brdev, in_dev,
 						       in_port, meta->src_mac,
 						       meta->dmac, &key, &eg)) {
 			rtl_fe_delete(fe, flow);
 			return;
 		}
+		if (fe_hit)
+			br_fdb_refresh_offload(in_dev, meta->src_mac, 0, true);
 	} else {
 		if (!rtl_fe_mcast_l3_resolve_egress(l3, meta->route,
 						    meta->in_ifindex,

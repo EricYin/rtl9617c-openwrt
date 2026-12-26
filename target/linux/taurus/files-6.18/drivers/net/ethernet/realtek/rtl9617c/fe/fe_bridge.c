@@ -420,59 +420,72 @@ static unsigned int rtl_fe_bridge_forward(void *priv, struct sk_buff *skb,
 	if (!lower || !brdev || !netif_is_bridge_master(brdev))
 		return NF_ACCEPT;
 
-	if (rtl_fe_mcast_hw_enabled() &&
-	    net_eq(state->net, &init_net) &&
-	    saved->protocol == ETH_P_IP &&
-	    packet.output.protocol == ETH_P_IP &&
-	    !saved->vid && !br_vlan_enabled(brdev) &&
-	    !skb_vlan_tag_present(skb) &&
-	    eth_hdr(skb)->h_proto == htons(ETH_P_IP) &&
-	    rtl_fe_bridge_is_ipv4_mcast_mac(saved->destination) &&
-	    ether_addr_equal(saved->source, packet.output.source) &&
-	    (ether_addr_equal(saved->destination, packet.output.destination) ||
-	     is_valid_ether_addr(packet.output.destination))) {
-		struct net_device *in_lower =
-			dev_get_by_index_rcu(state->net, saved->ingress);
+	if (is_multicast_ether_addr(saved->destination)) {
+		if (!rtl_fe_mcast_hw_enabled() ||
+		    !br_multicast_enabled(brdev) ||
+		    !rtl_fe_mcast_is_data_mac(saved->destination))
+			return NF_ACCEPT;
 
-		if (in_lower && !rtl_fe_bridge_dev_is_wifi(in_lower)) {
-			struct iphdr iphdr_buf;
-			const struct iphdr *iph;
+		if (net_eq(state->net, &init_net) &&
+		    saved->protocol == ETH_P_IP &&
+		    packet.output.protocol == ETH_P_IP &&
+		    !saved->vid && !br_vlan_enabled(brdev) &&
+		    !skb_vlan_tag_present(skb) &&
+		    eth_hdr(skb)->h_proto == htons(ETH_P_IP) &&
+		    rtl_fe_bridge_is_ipv4_mcast_mac(saved->destination) &&
+		    ether_addr_equal(saved->source, packet.output.source) &&
+		    (ether_addr_equal(saved->destination,
+				      packet.output.destination) ||
+		     is_valid_ether_addr(packet.output.destination))) {
+			struct net_device *in_lower =
+				dev_get_by_index_rcu(state->net,
+						     saved->ingress);
 
-			iph = skb_header_pointer(skb, 0, sizeof(iphdr_buf),
-						 &iphdr_buf);
-			if (iph && iph->ihl == 5 && !ip_is_fragment(iph) &&
-			    ipv4_is_multicast(iph->daddr) &&
-			    !ipv4_is_local_multicast(iph->daddr) &&
-			    iph->protocol == IPPROTO_UDP) {
-				u8 expected_dmac[ETH_ALEN];
-				__be16 ports[2];
-				const __be16 *p;
+			if (in_lower && !rtl_fe_bridge_dev_is_wifi(in_lower)) {
+				struct iphdr iphdr_buf;
+				const struct iphdr *iph;
 
-				ip_eth_mc_map(iph->daddr, expected_dmac);
-				p = skb_header_pointer(skb, sizeof(*iph),
-						       sizeof(ports), ports);
-				if (p && p[1] &&
-				    ether_addr_equal(saved->destination,
-						     expected_dmac)) {
-					struct rtl_mc_key key = {
-						.source = ntohl(iph->saddr),
-						.group = ntohl(iph->daddr),
-						.sport = ntohs(p[0]),
-						.dport = ntohs(p[1]),
-					};
+				iph = skb_header_pointer(skb, 0,
+							 sizeof(iphdr_buf),
+							 &iphdr_buf);
+				if (iph && iph->ihl == 5 &&
+				    !ip_is_fragment(iph) &&
+				    ipv4_is_multicast(iph->daddr) &&
+				    !ipv4_is_local_multicast(iph->daddr) &&
+				    iph->protocol == IPPROTO_UDP) {
+					u8 expected_dmac[ETH_ALEN];
+					__be16 ports[2];
+					const __be16 *p;
 
-					if (rtl_fe_mcast_l3_bridge_candidate(
-							bridge->fe,
-							brdev->ifindex,
-							saved->port,
-							saved->source,
-							saved->destination,
-							&key,
-							saved->pon_gem,
-							saved->pon_generation,
-							saved->tags,
-							saved->tag))
-						return NF_ACCEPT;
+					ip_eth_mc_map(iph->daddr,
+						      expected_dmac);
+					p = skb_header_pointer(skb,
+							       sizeof(*iph),
+							       sizeof(ports),
+							       ports);
+					if (p && p[1] &&
+					    ether_addr_equal(saved->destination,
+							     expected_dmac)) {
+						struct rtl_mc_key key = {
+							.source = ntohl(iph->saddr),
+							.group = ntohl(iph->daddr),
+							.sport = ntohs(p[0]),
+							.dport = ntohs(p[1]),
+						};
+
+						if (rtl_fe_mcast_l3_bridge_candidate(
+								bridge->fe,
+								brdev->ifindex,
+								saved->port,
+								saved->source,
+								saved->destination,
+								&key,
+								saved->pon_gem,
+								saved->pon_generation,
+								saved->tags,
+								saved->tag))
+							return NF_ACCEPT;
+					}
 				}
 			}
 		}

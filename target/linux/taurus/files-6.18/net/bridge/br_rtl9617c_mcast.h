@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Included after br_private.h. Return only ifindices and MACs. The caller
- * holds RTNL until it has finished resolving the returned devices.
+/* Included directly into net/bridge/br_multicast.c after br_private.h via
+ * 671-bridge-rtl9617c-multicast-snapshot.patch (requires CONFIG_BRIDGE=y
+ * because rtl9617c_fe invokes br_rtl9617c_mc_members() directly).
+ * Return only ifindices and MACs. The caller holds RTNL until it has
+ * finished resolving the returned devices.
  */
 #if IS_ENABLED(CONFIG_BRIDGE_IGMP_SNOOPING)
 #include <linux/etherdevice.h>

@@ -155,6 +155,7 @@ struct rtl_fe_mcast {
 
 int rtl_fe_mcast_init(struct rtl_fe *fe);
 int rtl_fe_mcast_prepare(struct rtl_fe *fe);
+void rtl_fe_mcast_stop(struct rtl_fe *fe);
 void rtl_fe_mcast_exit(struct rtl_fe *fe);
 int rtl_fe_mcast_alloc(struct rtl_fe *fe, u16 *mcgid);
 int rtl_fe_mcast_free(struct rtl_fe *fe, u16 mcgid);

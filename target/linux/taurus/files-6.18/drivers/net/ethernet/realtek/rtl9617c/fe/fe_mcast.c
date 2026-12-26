@@ -1233,6 +1233,21 @@ int rtl_fe_mcast_init(struct rtl_fe *fe)
 	return 0;
 }
 
+void rtl_fe_mcast_stop(struct rtl_fe *fe)
+{
+	struct rtl_fe_mcast *m;
+
+	if (!fe || !fe->mcast)
+		return;
+	m = fe->mcast;
+
+	mutex_lock(&rtl_fe_mcast_param_lock);
+	if (rtl_fe_mcast_active == fe)
+		rtl_fe_mcast_active = NULL;
+	mutex_unlock(&rtl_fe_mcast_param_lock);
+	cancel_work_sync(&m->hw_toggle_work);
+}
+
 void rtl_fe_mcast_exit(struct rtl_fe *fe)
 {
 	struct rtl_fe_mcast *m;
@@ -1244,11 +1259,7 @@ void rtl_fe_mcast_exit(struct rtl_fe *fe)
 		return;
 	m = fe->mcast;
 
-	mutex_lock(&rtl_fe_mcast_param_lock);
-	if (rtl_fe_mcast_active == fe)
-		rtl_fe_mcast_active = NULL;
-	mutex_unlock(&rtl_fe_mcast_param_lock);
-	cancel_work_sync(&m->hw_toggle_work);
+	rtl_fe_mcast_stop(fe);
 
 	mutex_lock(&m->lock);
 	list_for_each_entry_safe(group, next, &m->groups, list) {
@@ -1364,6 +1375,17 @@ static void rtl_fe_mcast_hw_toggle_work(struct work_struct *work)
 		rtl_fe_mcast_l3_invalidate(fe, true);
 		rtl_fe_bridge_mcast_flush(fe);
 		mutex_unlock(&fe->lock);
+
+		mutex_lock(&m->lock);
+		if (!READ_ONCE(mcast_hw) && !rtl_fe_mcast_ready_locked(fe)) {
+			list_for_each_entry(group, &m->groups, list) {
+				if (m->mcgid[group->mcgid].hw_programmed ||
+				    rtl_fe_mcast_members(m, group->mcgid))
+					rtl_fe_mcast_group_clear(fe,
+								 group->mcgid);
+			}
+		}
+		mutex_unlock(&m->lock);
 	}
 }
 

@@ -170,6 +170,7 @@ struct rtl_fe_flow {
 	u64 bytes;
 	u32 packets;
 	bool learned;
+	bool bridge_action;
 	bool cos_set;
 	bool deep_queue;
 	unsigned int bridge_index;

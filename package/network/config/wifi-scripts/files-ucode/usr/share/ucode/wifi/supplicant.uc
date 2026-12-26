@@ -105,7 +105,7 @@ function setup_sta(data, config, phy_features) {
 	set_default(config, 'ieee80211r', 0);
 	set_default(config, 'sae_pwe', 2);
 	set_default(config, 'multi_ap', 0);
-	set_default(config, 'multi_profile', 1);
+	set_default(config, 'multi_ap_profile', 1);
 	set_default(config, 'default_disabled', 0);
 
 	config.scan_ssid = 1;
@@ -366,7 +366,7 @@ export function generate(config_list, data, interface) {
 	if (!interface.config.default_macaddr)
 		config.macaddr = interface.config.macaddr;
 
-	if (interface.config.wds)
+	if (interface.config.wds || interface.config.multi_ap)
 		config.bridge = interface.bridge;
 
 	push(config_list, config);

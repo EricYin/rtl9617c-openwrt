@@ -826,6 +826,12 @@
 			"description": "Multi-AP Profile",
 			"type": "number"
 		},
+		"multi_ap_client_disallow": {
+			"description": "Multi-AP client disallow bitmap (1 = Profile-1 backhaul STA disallowed, 2 = Profile-2 backhaul STA disallowed)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 3
+		},
 		"multi_ap_backhaul_key": {
 			"type": "string"
 		},
@@ -834,12 +840,14 @@
 			"type": "string"
 		},
 		"multicast_to_unicast": {
-			"description": "Request that the AP will do multicast-to-unicast conversion for ARP, IPv4, and IPv6 frames ",
-			"type": "boolean"
+			"description": "Enable bridge multicast-to-unicast conversion (IGMP/MLD snooping)",
+			"type": "boolean",
+			"default": true
 		},
 		"multicast_to_unicast_all": {
-			"type": "alias",
-			"default": "multicast_to_unicast"
+			"description": "Request that the AP convert all multicast frames to unicast in mac80211",
+			"type": "boolean",
+			"default": false
 		},
 		"na_mcast_to_ucast": {
 			"description": "IPv6 Neighbor Advertisement multicast-to-unicast conversion",

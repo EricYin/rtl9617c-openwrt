@@ -321,6 +321,29 @@ void rtl9617c_ni_wifi_radio_detach(struct device *dev, unsigned int slot)
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_radio_detach);
 
+unsigned int rtl9617c_ni_wifi_radio_reclaim_chains(struct device *dev,
+						   unsigned int slot,
+						   const u32 *heads,
+						   unsigned int count)
+{
+	struct rtl9617c_ni *ni;
+	unsigned int reclaimed = 0;
+
+	if (!dev || !heads || !count || slot >= RTL_NI_WIFI_RADIOS)
+		return 0;
+	ni = dev_get_drvdata(dev);
+	if (!ni)
+		return 0;
+
+	mutex_lock(&ni->wifi_radio_lock);
+	mutex_lock(&ni->lock);
+	reclaimed = rtl_ni_qm_wifi_radio_reclaim_chains(ni, slot, heads, count);
+	mutex_unlock(&ni->lock);
+	mutex_unlock(&ni->wifi_radio_lock);
+	return reclaimed;
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_radio_reclaim_chains);
+
 u32 rtl9617c_ni_wifi_vp_read(struct device *dev, unsigned int slot)
 {
 	struct rtl9617c_ni *ni;

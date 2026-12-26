@@ -1,0 +1,87 @@
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index a8f7c1a..7aa1628 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -7716,6 +7716,7 @@ void ieee80211_rx_shortcut_account(struct ieee80211_sta *sta, u8 tid,
+ 				   u32 mpdus, u32 msdus, u32 bytes);
+ void ieee80211_rx_shortcut_rate(struct ieee80211_sta *sta,
+ 				struct ieee80211_rx_status *status);
++struct net_device *ieee80211_sta_get_netdev(struct ieee80211_sta *pubsta);
+ 
+ /**
+  * ieee80211_mark_rx_ba_filtered_frames - move RX BA window and mark filtered
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
+index e2e317e..4ace2d6 100644
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -620,7 +620,7 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
+ 
+ 	switch (sdata->vif.type) {
+ 	case NL80211_IFTYPE_AP_VLAN:
+-		list_del(&sdata->u.vlan.list);
++		list_del_rcu(&sdata->u.vlan.list);
+ 		RCU_INIT_POINTER(sdata->vif.bss_conf.chanctx_conf, NULL);
+ 		/* see comment in the default case below */
+ 		ieee80211_free_keys(sdata, true);
+@@ -1414,7 +1414,7 @@ int ieee80211_do_open(struct wireless_dev *wdev, bool coming_up)
+ 		if (!sdata->bss)
+ 			return -ENOLINK;
+ 
+-		list_add(&sdata->u.vlan.list, &sdata->bss->vlans);
++		list_add_rcu(&sdata->u.vlan.list, &sdata->bss->vlans);
+ 
+ 		master = container_of(sdata->bss,
+ 				      struct ieee80211_sub_if_data, u.ap);
+@@ -1657,8 +1657,10 @@ int ieee80211_do_open(struct wireless_dev *wdev, bool coming_up)
+ 	}
+ 	if (sdata->vif.type == NL80211_IFTYPE_NAN_DATA)
+ 		RCU_INIT_POINTER(sdata->u.nan_data.nmi, NULL);
+-	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+-		list_del(&sdata->u.vlan.list);
++	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN) {
++		list_del_rcu(&sdata->u.vlan.list);
++		synchronize_rcu();
++	}
+ 	/* Might not be initialized yet, but it is harmless */
+ 	sdata->bss = NULL;
+  err_flow_tbl:
+diff --git a/net/mac80211/sta_info.c b/net/mac80211/sta_info.c
+index 6df6d59..5b7ce57 100644
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -4134,3 +4134,35 @@ bool ieee80211_link_sta_update_rc_bw(struct ieee80211_link_data *link,
+ 
+ 	return true;
+ }
++
++struct net_device *ieee80211_sta_get_netdev(struct ieee80211_sta *pubsta)
++{
++	struct sta_info *sta;
++	struct ieee80211_sub_if_data *sdata;
++	struct net_device *dev;
++
++	if (!pubsta)
++		return NULL;
++
++	sta = container_of(pubsta, struct sta_info, sta);
++	sdata = READ_ONCE(sta->sdata);
++	if (!sdata)
++		return NULL;
++
++	dev = sdata->dev;
++	if (sdata->vif.type == NL80211_IFTYPE_AP && sdata->bss) {
++		struct ieee80211_sub_if_data *vlan;
++
++		rcu_read_lock();
++		list_for_each_entry_rcu(vlan, &sdata->bss->vlans, u.vlan.list) {
++			if (rcu_access_pointer(vlan->u.vlan.sta) == sta) {
++				dev = vlan->dev;
++				break;
++			}
++		}
++		rcu_read_unlock();
++	}
++
++	return dev;
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_get_netdev);

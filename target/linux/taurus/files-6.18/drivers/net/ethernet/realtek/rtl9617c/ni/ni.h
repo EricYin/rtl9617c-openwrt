@@ -71,7 +71,8 @@
 #define RTL_NI_WIFI_RADIOS		2
 #define RTL_NI_WIFI_EQ_5G_BUFS		2496U
 #define RTL_NI_WIFI_EQ_2G_BUFS		1248U
-#define RTL_NI_WIFI_EQ_BUFS		RTL_NI_WIFI_EQ_5G_BUFS
+#define RTL_NI_WIFI_EQ_BUFS		(RTL_NI_WIFI_EQ_5G_BUFS > RTL_NI_WIFI_EQ_2G_BUFS ? \
+					 RTL_NI_WIFI_EQ_5G_BUFS : RTL_NI_WIFI_EQ_2G_BUFS)
 #define RTL_NI_WIFI_EQ_CHUNK_BUFS	256U
 #define RTL_NI_WIFI_EQ_CHUNKS		DIV_ROUND_UP(RTL_NI_WIFI_EQ_BUFS, \
 						     RTL_NI_WIFI_EQ_CHUNK_BUFS)
@@ -302,7 +303,7 @@ struct rtl_ni_wifi_radio {
 	u16 bid_base;
 	bool pool_ready;
 	bool active;
-	DECLARE_BITMAP(reclaim_bm, RTL_NI_WIFI_EQ_5G_BUFS);
+	DECLARE_BITMAP(reclaim_bm, RTL_NI_WIFI_EQ_BUFS);
 	const struct rtl9617c_ni_dma_reset_ops *reset_ops;
 	void *reset_ctx;
 };

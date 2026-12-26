@@ -6,6 +6,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/module.h>
+#include <net/ip.h>
 #include <net/ipv6.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_bridge.h>
@@ -384,6 +385,21 @@ static unsigned int rtl_fe_bridge_capture(void *priv, struct sk_buff *skb,
 	return NF_ACCEPT;
 }
 
+static bool rtl_fe_bridge_dev_is_wifi(const struct net_device *dev)
+{
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	return dev && dev->ieee80211_ptr != NULL;
+#else
+	return false;
+#endif
+}
+
+static bool rtl_fe_bridge_is_ipv4_mcast_mac(const u8 *mac)
+{
+	return mac[0] == 0x01 && mac[1] == 0x00 && mac[2] == 0x5e &&
+	       !(mac[3] & 0x80) && rtl_fe_mcast_is_data_mac(mac);
+}
+
 static unsigned int rtl_fe_bridge_forward(void *priv, struct sk_buff *skb,
 					  const struct nf_hook_state *state)
 {
@@ -403,6 +419,64 @@ static unsigned int rtl_fe_bridge_forward(void *priv, struct sk_buff *skb,
 	brdev = netdev_master_upper_dev_get_rcu(state->out);
 	if (!lower || !brdev || !netif_is_bridge_master(brdev))
 		return NF_ACCEPT;
+
+	if (rtl_fe_mcast_hw_enabled() &&
+	    net_eq(state->net, &init_net) &&
+	    saved->protocol == ETH_P_IP &&
+	    packet.output.protocol == ETH_P_IP &&
+	    !saved->vid && !br_vlan_enabled(brdev) &&
+	    !skb_vlan_tag_present(skb) &&
+	    eth_hdr(skb)->h_proto == htons(ETH_P_IP) &&
+	    rtl_fe_bridge_is_ipv4_mcast_mac(saved->destination) &&
+	    ether_addr_equal(saved->source, packet.output.source) &&
+	    (ether_addr_equal(saved->destination, packet.output.destination) ||
+	     is_valid_ether_addr(packet.output.destination))) {
+		struct net_device *in_lower =
+			dev_get_by_index_rcu(state->net, saved->ingress);
+
+		if (in_lower && !rtl_fe_bridge_dev_is_wifi(in_lower)) {
+			struct iphdr iphdr_buf;
+			const struct iphdr *iph;
+
+			iph = skb_header_pointer(skb, 0, sizeof(iphdr_buf),
+						 &iphdr_buf);
+			if (iph && iph->ihl == 5 && !ip_is_fragment(iph) &&
+			    ipv4_is_multicast(iph->daddr) &&
+			    !ipv4_is_local_multicast(iph->daddr) &&
+			    iph->protocol == IPPROTO_UDP) {
+				u8 expected_dmac[ETH_ALEN];
+				__be16 ports[2];
+				const __be16 *p;
+
+				ip_eth_mc_map(iph->daddr, expected_dmac);
+				p = skb_header_pointer(skb, sizeof(*iph),
+						       sizeof(ports), ports);
+				if (p && p[1] &&
+				    ether_addr_equal(saved->destination,
+						     expected_dmac)) {
+					struct rtl_mc_key key = {
+						.source = ntohl(iph->saddr),
+						.group = ntohl(iph->daddr),
+						.sport = ntohs(p[0]),
+						.dport = ntohs(p[1]),
+					};
+
+					if (rtl_fe_mcast_l3_bridge_candidate(
+							bridge->fe,
+							brdev->ifindex,
+							saved->port,
+							saved->source,
+							saved->destination,
+							&key,
+							saved->pon_gem,
+							saved->pon_generation,
+							saved->tags,
+							saved->tag))
+						return NF_ACCEPT;
+				}
+			}
+		}
+	}
 
 	packet.input = *saved;
 	packet.output.port = state->out->ifindex;
@@ -520,6 +594,9 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 		struct net_device *out_port = __dev_get_by_index(packet->net,
 								 out->port);
 
+		if (!brdev || data.input->wifi_id ||
+		    !br_multicast_enabled(brdev))
+			return -EOPNOTSUPP;
 		if (rtl_fe_bridge_host_joined(brdev, in->destination))
 			return -EOPNOTSUPP;
 		if (!rtl_fe_mcast_lookup_hw(fe, packet->net, packet->bridge,
@@ -634,7 +711,8 @@ static bool rtl_fe_bridge_snap_valid(struct rtl_fe *fe,
 				 snap->bridge_ingress, snap->bridge_egress,
 				 snap->source, snap->destination,
 				 snap->vid, snap->mcast) ||
-	    (snap->mcast && (rtl_fe_bridge_host_joined(brdev, snap->destination) ||
+	    (snap->mcast && (!br_multicast_enabled(brdev) ||
+			     rtl_fe_bridge_host_joined(brdev, snap->destination) ||
 			     !rtl_fe_mcast_lookup_hw(fe, snap->net,
 						     snap->bridge_index,
 						     snap->destination, snap->vid,
@@ -825,10 +903,29 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 
 static void rtl_fe_bridge_invalidate(struct rtl_fe_bridge *bridge, bool flush)
 {
+	if (!bridge || READ_ONCE(bridge->stopping))
+		return;
 	atomic_inc(&bridge->epoch);
 	if (flush)
 		atomic_set(&bridge->flush, 1);
 	mod_delayed_work(system_wq, &bridge->work, 0);
+}
+
+void rtl_fe_bridge_mcast_flush(struct rtl_fe *fe)
+{
+	struct rtl_fe_bridge *bridge = fe ? fe->bridge : NULL;
+	struct rtl_fe_flow *flow, *next;
+
+	lockdep_assert_held(&fe->lock);
+	list_for_each_entry_safe(flow, next, &fe->bridge_flows, bridge_list) {
+		if (!flow->mcast || flow->deleting)
+			continue;
+		rtl_fe_delete(fe, flow);
+	}
+	if (bridge && !READ_ONCE(bridge->stopping)) {
+		atomic_inc(&bridge->epoch);
+		mod_delayed_work(system_wq, &bridge->work, 0);
+	}
 }
 
 static void rtl_fe_bridge_queue_flush(struct rtl_fe_bridge *bridge,

@@ -133,6 +133,19 @@ static bool rtl_fe_wifi_client(const struct rtl_fe_port *port)
 #endif
 }
 
+static bool rtl_fe_wifi_port_routed(const struct rtl_fe_port *port)
+{
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	const struct wireless_dev *wdev = port->netdev->ieee80211_ptr;
+
+	return wdev &&
+	       (wdev->iftype == NL80211_IFTYPE_STATION ||
+		(wdev->iftype == NL80211_IFTYPE_AP_VLAN && wdev->use_4addr));
+#else
+	return false;
+#endif
+}
+
 static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 						 struct rtl_fe_port *port,
 						 const u8 *address)
@@ -141,7 +154,7 @@ static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 
 	list_for_each_entry(peer, &fe->wifi_peers, list)
 		if (peer->port == port &&
-		    (rtl_fe_wifi_client(port) ||
+		    (rtl_fe_wifi_port_routed(port) ||
 		     ether_addr_equal(peer->address, address)))
 			return peer;
 	return NULL;
@@ -3102,7 +3115,7 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 		flow->pol_bound = true;
 		return 0;
 	}
-	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE)
+	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return 0;
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
@@ -3176,7 +3189,7 @@ static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 	unsigned int i;
 
 	if (!fe->te || !rtl_te_audit_is_enabled(fe->te) ||
-	    data->kind == RTL_FE_RULE_BRIDGE)
+	    data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return;
 
 	memset(&t, 0, sizeof(t));
@@ -3489,7 +3502,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->hashed = true;
 	list_add_tail(&flow->list, &fe->flows);
 
-	if (data->kind != RTL_FE_RULE_BRIDGE) {
+	if (data->kind != RTL_FE_RULE_BRIDGE && !data->action.bridge) {
 		ret = rtl_fe_smac_get(fe, data->source, &flow->source_mac);
 		if (ret)
 			goto rollback;
@@ -3664,7 +3677,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		goto rollback;
 	mutex_lock(&fe->age_lock);
 	ret = rtl_fe_age_write_locked(fe, index, 1);
-	if (!ret && (cookie || data->kind == RTL_FE_RULE_BRIDGE) &&
+	if (!ret && (cookie || data->kind == RTL_FE_RULE_BRIDGE ||
+		     data->action.bridge) &&
 	    !flow->counted && fe->slot_flows && fe->age_row_mask) {
 		unsigned int row = index / RTL_FE_AGE_SLOTS;
 		unsigned int bit = index % RTL_FE_AGE_SLOTS;
@@ -4133,7 +4147,7 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 		peer->destination = destination;
 	list_for_each_entry(flow, &fe->flows, list) {
 		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
-		    (!rtl_fe_wifi_client(port) &&
+		    (!rtl_fe_wifi_port_routed(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;
 		ret = rtl_fe_age_write(fe, flow->hash_index, 0);

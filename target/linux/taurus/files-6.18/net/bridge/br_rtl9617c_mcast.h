@@ -12,6 +12,7 @@ int br_rtl9617c_mc_members(struct net_device *dev, const struct rtl_mc_key *key,
 {
 	struct net_bridge_mdb_entry *star, *mp = NULL;
 	struct net_bridge_port_group *pg;
+	struct ethhdr eth = { .h_proto = htons(ETH_P_IP) };
 	struct net_bridge *br;
 	struct br_ip ip;
 	int n = 0;
@@ -25,7 +26,8 @@ int br_rtl9617c_mc_members(struct net_device *dev, const struct rtl_mc_key *key,
 	ip.dst.ip4 = htonl(key->group);
 
 	spin_lock_bh(&br->multicast_lock);
-	if (!br_opt_get(br, BROPT_MULTICAST_ENABLED) || br_vlan_enabled(dev))
+	if (!br_opt_get(br, BROPT_MULTICAST_ENABLED) || br_vlan_enabled(dev) ||
+	    !br_multicast_querier_exists(&br->multicast_ctx, &eth, NULL))
 		goto unsupported;
 	/* Mirror br_mdb_entry_skb_get() for VID 0. A router port may
 	 * require a separate copy not described by the listener list.

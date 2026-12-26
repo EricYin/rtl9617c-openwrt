@@ -36,13 +36,44 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include <net/switchdev.h>
 
 #include "fe_priv.h"
 #include "fe_mcast.h"
+#include "fe_mcast_l3.h"
 
 static bool mcast_hw;
-module_param(mcast_hw, bool, 0644);
+static DEFINE_MUTEX(rtl_fe_mcast_param_lock);
+static struct rtl_fe *rtl_fe_mcast_active;
+
+static int rtl_fe_mcast_hw_set(const char *val, const struct kernel_param *kp)
+{
+	bool old_val, new_val;
+	int ret;
+
+	if (!val)
+		val = "1";
+	ret = kstrtobool(val, &new_val);
+	if (ret)
+		return ret;
+
+	mutex_lock(&rtl_fe_mcast_param_lock);
+	old_val = READ_ONCE(mcast_hw);
+	WRITE_ONCE(mcast_hw, new_val);
+	if (new_val != old_val && rtl_fe_mcast_active &&
+	    rtl_fe_mcast_active->mcast)
+		schedule_work(&rtl_fe_mcast_active->mcast->hw_toggle_work);
+	mutex_unlock(&rtl_fe_mcast_param_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops rtl_fe_mcast_hw_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = rtl_fe_mcast_hw_set,
+	.get = param_get_bool,
+};
+module_param_cb(mcast_hw, &rtl_fe_mcast_hw_ops, &mcast_hw, 0644);
 MODULE_PARM_DESC(mcast_hw,
 		 "Program hardware MCE and ARB MC FIB entries on switchdev MDB events (default 0)");
 
@@ -785,7 +816,7 @@ bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const struct net *net,
 			    group->vid != vid ||
 			    !ether_addr_equal(group->addr, addr))
 				continue;
-			if (group->host_member ||
+			if (group->host_users ||
 			    rtl_fe_mcast_has_non_hw(group))
 				break;
 			count = (u8)rtl_fe_mcast_mask_weight(group->ports);
@@ -1171,6 +1202,8 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe)
 	return 0;
 }
 
+static void rtl_fe_mcast_hw_toggle_work(struct work_struct *work);
+
 int rtl_fe_mcast_init(struct rtl_fe *fe)
 {
 	struct rtl_fe_mcast *m;
@@ -1179,6 +1212,8 @@ int rtl_fe_mcast_init(struct rtl_fe *fe)
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
+	m->fe = fe;
+	INIT_WORK(&m->hw_toggle_work, rtl_fe_mcast_hw_toggle_work);
 	mutex_init(&m->lock);
 	INIT_LIST_HEAD(&m->groups);
 	for (i = 0; i < RTL_FE_MCAST_MCGIDS; i++) {
@@ -1189,6 +1224,9 @@ int rtl_fe_mcast_init(struct rtl_fe *fe)
 
 	m->ready = rtl_fe_mcast_probe(fe) == 0;
 	fe->mcast = m;
+	mutex_lock(&rtl_fe_mcast_param_lock);
+	rtl_fe_mcast_active = fe;
+	mutex_unlock(&rtl_fe_mcast_param_lock);
 	if (!m->ready)
 		dev_warn(fe->dev,
 			 "mcast: L3PE multicast tables not ready; programming deferred\n");
@@ -1205,6 +1243,12 @@ void rtl_fe_mcast_exit(struct rtl_fe *fe)
 	if (!fe || !fe->mcast)
 		return;
 	m = fe->mcast;
+
+	mutex_lock(&rtl_fe_mcast_param_lock);
+	if (rtl_fe_mcast_active == fe)
+		rtl_fe_mcast_active = NULL;
+	mutex_unlock(&rtl_fe_mcast_param_lock);
+	cancel_work_sync(&m->hw_toggle_work);
 
 	mutex_lock(&m->lock);
 	list_for_each_entry_safe(group, next, &m->groups, list) {
@@ -1267,14 +1311,14 @@ static void rtl_fe_mcast_group_reconcile(struct rtl_fe *fe,
 		if (member->is_hw)
 			rtl_fe_mcast_port_set(group->ports, member->source);
 
-	if (rtl_fe_mcast_mask_empty(group->ports) && !group->host_member &&
+	if (rtl_fe_mcast_mask_empty(group->ports) && !group->host_users &&
 	    list_empty(&group->members)) {
 		rtl_fe_mcast_group_release(fe, group);
 		return;
 	}
 	if (!reprogram)
 		return;
-	if (!mcast_hw || rtl_fe_mcast_ready_locked(fe)) {
+	if (!READ_ONCE(mcast_hw) || rtl_fe_mcast_ready_locked(fe)) {
 		fe->mcast->mcgid[group->mcgid].hw_programmed = false;
 		return;
 	}
@@ -1283,6 +1327,44 @@ static void rtl_fe_mcast_group_reconcile(struct rtl_fe *fe,
 	else
 		rtl_fe_mcast_program_ports_locked(fe, group->mcgid,
 						  group->ports);
+}
+
+static void rtl_fe_mcast_hw_toggle_work(struct work_struct *work)
+{
+	struct rtl_fe_mcast *m = container_of(work, struct rtl_fe_mcast,
+					      hw_toggle_work);
+	struct rtl_fe *fe = m->fe;
+	struct rtl_fe_mcast_group *group;
+
+	if (!fe)
+		return;
+
+	if (READ_ONCE(mcast_hw)) {
+		mutex_lock(&m->lock);
+		if (READ_ONCE(mcast_hw) && !rtl_fe_mcast_ready_locked(fe)) {
+			list_for_each_entry(group, &m->groups, list) {
+				if (m->mcgid[group->mcgid].hw_programmed)
+					continue;
+				if (rtl_fe_mcast_mask_empty(group->ports))
+					rtl_fe_mcast_group_clear(fe,
+								 group->mcgid);
+				else
+					rtl_fe_mcast_program_ports_locked(fe,
+									  group->mcgid,
+									  group->ports);
+			}
+		}
+		mutex_unlock(&m->lock);
+
+		mutex_lock(&fe->lock);
+		rtl_fe_mcast_l3_invalidate(fe, false);
+		mutex_unlock(&fe->lock);
+	} else {
+		mutex_lock(&fe->lock);
+		rtl_fe_mcast_l3_invalidate(fe, true);
+		rtl_fe_bridge_mcast_flush(fe);
+		mutex_unlock(&fe->lock);
+	}
 }
 
 bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const struct net *net,
@@ -1309,7 +1391,7 @@ bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const struct net *net,
 		    group->vid != vid ||
 		    !ether_addr_equal(group->addr, addr))
 			continue;
-		is_blocked = group->host_member ||
+		is_blocked = !!group->host_users ||
 			     rtl_fe_mcast_has_non_hw(group);
 		if (!is_blocked && !rtl_fe_mcast_mask_empty(group->ports)) {
 			if (ports)
@@ -1478,6 +1560,8 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 			member = rtl_fe_mcast_member_find(group, orig_ifindex);
 			if (!member)
 				continue;
+			if (member->users && --member->users)
+				break;
 			reprogram = member->is_hw;
 			list_del(&member->list);
 			kfree(member);
@@ -1520,11 +1604,14 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 				br_ifindex, mdb->addr, mdb->vid, mcgid);
 		}
 		if (is_host) {
-			found->host_member = true;
+			found->host_users++;
 			goto unlock;
 		}
-		if (rtl_fe_mcast_member_find(found, orig_ifindex))
+		member = rtl_fe_mcast_member_find(found, orig_ifindex);
+		if (member) {
+			member->users++;
 			goto unlock;
+		}
 		member = kzalloc(sizeof(*member), GFP_KERNEL);
 		if (!member) {
 			if (created)
@@ -1532,12 +1619,13 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 			goto unlock;
 		}
 		member->ifindex = orig_ifindex;
+		member->users = 1;
 		member->source = source;
 		member->is_hw = is_hw;
 		list_add_tail(&member->list, &found->members);
 		if (is_hw) {
 			rtl_fe_mcast_port_set(found->ports, source);
-			if (mcast_hw && !rtl_fe_mcast_ready_locked(fe))
+			if (READ_ONCE(mcast_hw) && !rtl_fe_mcast_ready_locked(fe))
 				rtl_fe_mcast_program_ports_locked(fe,
 								  found->mcgid,
 								  found->ports);
@@ -1550,12 +1638,15 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 	if (!found)
 		goto unlock;
 	if (is_host) {
-		found->host_member = false;
+		if (found->host_users && --found->host_users)
+			goto unlock;
 		rtl_fe_mcast_group_reconcile(fe, found, false);
 		goto unlock;
 	}
 	member = rtl_fe_mcast_member_find(found, orig_ifindex);
 	if (!member)
+		goto unlock;
+	if (member->users && --member->users)
 		goto unlock;
 	reprogram = member->is_hw;
 	list_del(&member->list);
@@ -1763,7 +1854,7 @@ static int rtl_fe_mcast_show(struct seq_file *s, void *unused)
 	list_for_each_entry(group, &m->groups, list) {
 		seq_printf(s, "group %pM vid=%u mcgid=%u mce=%u host=%u non_hw=%u ports=",
 			   group->addr, group->vid, group->mcgid,
-			   m->mcgid[group->mcgid].hw_index, group->host_member,
+			   m->mcgid[group->mcgid].hw_index, group->host_users,
 			   rtl_fe_mcast_non_hw_count(group));
 		for (i = 0; i < RTL_FE_MCAST_MASK_BYTES; i++)
 			seq_printf(s, "%02x", group->ports[i]);

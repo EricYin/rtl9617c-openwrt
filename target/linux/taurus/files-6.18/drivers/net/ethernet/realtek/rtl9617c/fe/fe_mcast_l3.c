@@ -113,6 +113,7 @@ struct rtl_fe_mcast_l3_ev {
 };
 
 struct rtl_fe_mcast_l3_pkt {
+	bool is_bridge;
 	u8 family;
 	u8 proto;
 	u16 sport;
@@ -126,10 +127,12 @@ struct rtl_fe_mcast_l3_pkt {
 	u64 pon_generation;
 	u8 pon_tags;
 	struct rtl9617c_bridge_tag pon_tag[2];
+	u8 src_mac[ETH_ALEN];
 	u8 dmac[ETH_ALEN];
 };
 
 struct rtl_fe_mcast_l3_meta {
+	bool is_bridge;
 	u8 channel;
 	u8 radios;
 	struct rtl_mc_radio_set set[RTL_MC_RADIOS];
@@ -143,6 +146,7 @@ struct rtl_fe_mcast_l3_meta {
 	int out_ifindex;
 	u32 src[4];
 	u32 dst[4];
+	u8 src_mac[ETH_ALEN];
 	u8 dmac[ETH_ALEN];
 	u8 smac[ETH_ALEN];
 	unsigned int mtu;
@@ -606,15 +610,19 @@ static int rtl_mc_peer_slot(struct rtl_fe *fe, struct rtl_fe_port *p,
 	return -ENOENT;
 }
 
-/* L2 still uses the conservative MAC-only MDB veto. */
 static bool rtl_mc_resolve(struct rtl_fe *fe, struct net_device *brdev,
-			   struct rtl_fe_port *in, const struct rtl_mc_key *key,
-			   struct rtl_fe_mcast_l3_egress *eg)
+			   struct net_device *in_dev, struct rtl_fe_port *in,
+			   const struct rtl_mc_key *key,
+			   struct rtl_fe_mcast_l3_egress *eg,
+			   bool is_bridge)
 {
 	struct rtl_mc_member members[RTL_MC_MEMBERS] = {};
 	struct rtl_fe_mcast_l3 *l3 = fe->mcast_l3;
 	bool have_wired = false;
 	int i, j, n;
+
+	if (is_bridge && in->wifi_id)
+		return false;
 
 	n = br_rtl9617c_mc_members(brdev, key, members);
 	for (i = 0; i < n; i++) {
@@ -632,8 +640,15 @@ static bool rtl_mc_resolve(struct rtl_fe *fe, struct net_device *brdev,
 			return false;
 		real = rtl_fe_mcast_l3_unwrap_vlans(dev, vlan, &vlan_cnt);
 		p = real ? rtl_fe_port_find(fe, real) : NULL;
-		if (!rtl_fe_mcast_l3_port_ready(p) || p == in || real == fe->itu_netdev)
+		if (!rtl_fe_mcast_l3_port_ready(p) || real == fe->itu_netdev)
 			return false;
+		if (p == in) {
+			if (is_bridge && rtl_fe_mcast_can_replicate(p) &&
+			    dev == in_dev &&
+			    !br_port_flag_is_set(dev, BR_HAIRPIN_MODE))
+				continue;
+			return false;
+		}
 		if (rtl_fe_mcast_can_replicate(p)) {
 			if (!rtl_fe_is_lan_dest(p->source) ||
 			    !is_zero_ether_addr(members[i].addr))
@@ -676,7 +691,7 @@ static bool rtl_mc_resolve(struct rtl_fe *fe, struct net_device *brdev,
 	 */
 	if (eg->radios && (eg->vlan_cnt || in->wifi_id || brdev->mtu > ETH_DATA_LEN))
 		return false;
-	return n > 0 && eg->first_port;
+	return n > 0 && eg->first_port && !rtl_fe_mcast_l3_mask_empty(eg->ports);
 }
 
 static int rtl_mc_publish(struct rtl_fe_mcast_l3 *l3, unsigned int channel,
@@ -754,7 +769,9 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 				struct rtl_fe_port *p = rtl_fe_port_find(fe, lower);
 
 				if (p && p->wifi_id)
-					return rtl_mc_resolve(fe, brdev, in_port, key, eg);
+					return rtl_mc_resolve(fe, brdev, NULL,
+							      in_port, key, eg,
+							      false);
 			}
 		}
 		if (!rtl_fe_mcast_lookup_ports(fe, dev_net(brdev),
@@ -881,6 +898,44 @@ static bool rtl_fe_mcast_l3_resolve_egress(struct rtl_fe_mcast_l3 *l3,
 	}
 }
 
+static bool rtl_fe_mcast_l3_resolve_l2_bridge(struct rtl_fe *fe,
+					      struct net_device *brdev,
+					      struct net_device *in_dev,
+					      struct rtl_fe_port *in_port,
+					      const u8 *src_mac,
+					      const u8 *dmac,
+					      const struct rtl_mc_key *key,
+					      struct rtl_fe_mcast_l3_egress *eg)
+{
+	u8 stp_state;
+
+	memset(eg, 0, sizeof(*eg));
+	if (!brdev || !in_dev || !in_port || !key || !key->source)
+		return false;
+	if (!netif_is_bridge_master(brdev) || !netif_running(brdev) ||
+	    br_vlan_enabled(brdev) || !br_multicast_enabled(brdev))
+		return false;
+	if (in_port->wifi_id)
+		return false;
+	if (netdev_master_upper_dev_get(in_dev) != brdev ||
+	    !netif_running(in_dev) || !netif_carrier_ok(in_dev))
+		return false;
+
+	rcu_read_lock();
+	stp_state = br_port_get_stp_state(in_dev);
+	rcu_read_unlock();
+	if (stp_state != BR_STATE_FORWARDING)
+		return false;
+
+	if (br_fdb_find_port(brdev, src_mac, 0) != in_dev)
+		return false;
+	if (rtl_fe_mcast_l3_host_joined(brdev, dmac))
+		return false;
+
+	eg->out_dev = brdev;
+	return rtl_mc_resolve(fe, brdev, in_dev, in_port, key, eg, true);
+}
+
 static bool rtl_fe_mcast_l3_known(struct rtl_fe *fe,
 				  const struct rtl_fe_mcast_l3_pkt *pkt)
 {
@@ -907,7 +962,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 				 const struct rtl_fe_mcast_l3_pkt *pkt)
 {
 	struct rtl_fe *fe = l3->fe;
-	struct rtl_fe_mcast_l3_route *r;
+	struct rtl_fe_mcast_l3_route *r = NULL;
 	struct rtl_fe_mcast_l3_egress eg;
 	struct rtl_mc_key key;
 	struct rtl_fe_mcast_l3_meta *meta;
@@ -935,10 +990,12 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 		return -ENOSPC;
 	}
 
-	r = rtl_fe_mcast_l3_match_route(l3, pkt);
-	if (!r) {
-		l3->rejects++;
-		return -ENOENT;
+	if (!pkt->is_bridge) {
+		r = rtl_fe_mcast_l3_match_route(l3, pkt);
+		if (!r) {
+			l3->rejects++;
+			return -ENOENT;
+		}
 	}
 
 	in_dev = __dev_get_by_index(&init_net, pkt->in_ifindex);
@@ -955,14 +1012,27 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 
 	key = rtl_mc_make_key(pkt->family, pkt->proto, pkt->src[3], pkt->dst[3],
 			      pkt->sport, pkt->dport);
-	if (!rtl_fe_mcast_l3_resolve_egress(l3, r, pkt->in_ifindex,
-					    in_port, pkt->dmac, &key, &eg)) {
-		l3->rejects++;
-		return -EOPNOTSUPP;
-	}
-	if (eg.out_dev->ifindex != pkt->out_ifindex) {
-		l3->rejects++;
-		return -ENOENT;
+	if (pkt->is_bridge) {
+		struct net_device *brdev = __dev_get_by_index(&init_net,
+							      pkt->out_ifindex);
+
+		if (!rtl_fe_mcast_l3_resolve_l2_bridge(fe, brdev, in_dev,
+						       in_port, pkt->src_mac,
+						       pkt->dmac, &key, &eg)) {
+			l3->rejects++;
+			return -EOPNOTSUPP;
+		}
+	} else {
+		if (!rtl_fe_mcast_l3_resolve_egress(l3, r, pkt->in_ifindex,
+						    in_port, pkt->dmac, &key,
+						    &eg)) {
+			l3->rejects++;
+			return -EOPNOTSUPP;
+		}
+		if (eg.out_dev->ifindex != pkt->out_ifindex) {
+			l3->rejects++;
+			return -ENOENT;
+		}
 	}
 
 	/* Ask the radios first. A sleeping receiver or a stream in backoff
@@ -1012,7 +1082,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	memcpy(data.vlan, in_vlan, sizeof(data.vlan));
 
 	data.action = (struct rtl_fe_action){
-		.bridge = 0,
+		.bridge = pkt->is_bridge ? 1 : 0,
 		.mcast = true,
 		.destination = hw_index,
 		.deep_queue = 0,
@@ -1022,22 +1092,25 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 		.vlan_count = eg.vlan_cnt,
 	};
 	memcpy(data.action.vlan, eg.vlan, sizeof(data.action.vlan));
-	ether_addr_copy(data.source, eg.smac);
+	ether_addr_copy(data.source, pkt->is_bridge ? pkt->src_mac : eg.smac);
 	ether_addr_copy(data.destination, pkt->dmac);
-	data.mtu = eg.mtu;
+	data.mtu = pkt->is_bridge ? 0 : eg.mtu;
 	data.ethernet_bytes = ETH_HLEN + VLAN_HLEN * eg.vlan_cnt;
-	write_pnet(&data.in_acct.net, dev_net(in_dev));
-	write_pnet(&data.out_acct.net, dev_net(eg.out_dev));
-	if (in_dev != in_real) {
-		data.in_acct.count = 1;
-		data.in_acct.devs[0].ifindex = in_dev->ifindex;
-		data.in_acct.devs[0].trim = ETH_HLEN + VLAN_HLEN * in_vlan_cnt;
-	}
-	if (eg.out_dev && eg.out_dev != eg.first_port->netdev) {
-		data.out_acct.count = 1;
-		data.out_acct.devs[0].ifindex = eg.out_dev->ifindex;
-		data.out_acct.devs[0].trim = is_vlan_dev(eg.out_dev) ?
-					     VLAN_HLEN * eg.vlan_cnt : 0;
+	if (!pkt->is_bridge) {
+		write_pnet(&data.in_acct.net, dev_net(in_dev));
+		write_pnet(&data.out_acct.net, dev_net(eg.out_dev));
+		if (in_dev != in_real) {
+			data.in_acct.count = 1;
+			data.in_acct.devs[0].ifindex = in_dev->ifindex;
+			data.in_acct.devs[0].trim =
+				ETH_HLEN + VLAN_HLEN * in_vlan_cnt;
+		}
+		if (eg.out_dev && eg.out_dev != eg.first_port->netdev) {
+			data.out_acct.count = 1;
+			data.out_acct.devs[0].ifindex = eg.out_dev->ifindex;
+			data.out_acct.devs[0].trim = is_vlan_dev(eg.out_dev) ?
+						     VLAN_HLEN * eg.vlan_cnt : 0;
+		}
 	}
 
 	if (fe->itu_netdev && in_port->netdev == fe->itu_netdev && pkt->pon_gem) {
@@ -1062,6 +1135,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	if (!flow)
 		goto fail_group;
 
+	meta->is_bridge = pkt->is_bridge;
 	meta->family = pkt->family;
 	meta->proto = pkt->proto;
 	meta->sport = pkt->sport;
@@ -1070,6 +1144,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	meta->out_ifindex = pkt->out_ifindex;
 	memcpy(meta->src, pkt->src, sizeof(meta->src));
 	memcpy(meta->dst, pkt->dst, sizeof(meta->dst));
+	ether_addr_copy(meta->src_mac, pkt->src_mac);
 	ether_addr_copy(meta->dmac, pkt->dmac);
 	ether_addr_copy(meta->smac, eg.smac);
 	meta->mtu = eg.mtu;
@@ -1105,11 +1180,13 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 		l3->rejects++;
 		return ret;
 	}
-	meta->route = r;
-	meta->mfc = r->mfc;
-	mr_cache_hold(meta->mfc);
-	r->offload_flows++;
-	r->mfc->mfc_flags |= MFC_OFFLOAD;
+	if (!pkt->is_bridge) {
+		meta->route = r;
+		meta->mfc = r->mfc;
+		mr_cache_hold(meta->mfc);
+		r->offload_flows++;
+		r->mfc->mfc_flags |= MFC_OFFLOAD;
+	}
 	l3->learned++;
 	return 0;
 
@@ -1125,26 +1202,40 @@ fail_meta:
 	return ret;
 }
 
-static void rtl_fe_mcast_l3_sync_stats(struct rtl_fe *fe,
+static bool rtl_fe_mcast_l3_sync_stats(struct rtl_fe *fe,
 				       struct rtl_fe_flow *flow,
 				       struct rtl_fe_mcast_l3_meta *meta)
 {
 	u32 words[RTL_FE_COUNTER_WORDS], packets, packet_delta;
+	unsigned long lu;
 	unsigned int age = 0;
 	u64 bytes, byte_delta, ip_bytes;
+	bool hit = false;
 
 	if (!flow->published)
-		return;
+		return false;
+
+	lu = READ_ONCE(flow->lastused);
+	if (time_after(lu, meta->last_hw_hit)) {
+		meta->last_hw_hit = lu;
+		hit = true;
+	}
 
 	if (!rtl_fe_age_read(fe, flow->hash_index, &age) && age > 1) {
+		unsigned long now = jiffies;
+
 		rtl_fe_age_write(fe, flow->hash_index, 1);
-		flow->lastused = jiffies;
-		meta->last_hw_hit = jiffies;
+		WRITE_ONCE(flow->lastused, now);
+		meta->last_hw_hit = now;
+		hit = true;
 	}
+
+	if (meta->is_bridge || !meta->mfc)
+		return hit;
 
 	if (flow->counted) {
 		if (rtl_fe_counter_read(fe, flow->counter, words))
-			return;
+			return hit;
 		bytes = ((u64)words[1] << 32) | words[0];
 		packets = words[2] + words[3];
 		packet_delta = packets - flow->packets;
@@ -1156,15 +1247,16 @@ static void rtl_fe_mcast_l3_sync_stats(struct rtl_fe *fe,
 
 			ip_bytes = byte_delta > l2_bytes ?
 				   byte_delta - l2_bytes : byte_delta;
-			flow->lastused = jiffies;
+			WRITE_ONCE(flow->lastused, jiffies);
 			meta->last_hw_hit = jiffies;
 			atomic_long_add(packet_delta,
 					&meta->mfc->mfc_un.res.pkt);
 			atomic_long_add(ip_bytes,
 					&meta->mfc->mfc_un.res.bytes);
 			WRITE_ONCE(meta->mfc->mfc_un.res.lastuse, jiffies);
+			hit = true;
 		}
-	} else if (age > 1) {
+	} else if (hit) {
 		/* Shared EIF slot has no exclusive counter; nudge MFC pkt/lastuse
 		 * once per active second so proxies polling SIOCGETSGCNT keep the
 		 * route alive while offloaded.
@@ -1172,6 +1264,7 @@ static void rtl_fe_mcast_l3_sync_stats(struct rtl_fe *fe,
 		atomic_long_inc(&meta->mfc->mfc_un.res.pkt);
 		WRITE_ONCE(meta->mfc->mfc_un.res.lastuse, jiffies);
 	}
+	return hit;
 }
 
 static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
@@ -1184,15 +1277,13 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 	struct net_device *in_dev, *in_real;
 	struct rtl_fe_port *in_port;
 	struct rtl_fe_vlan in_vlan[2];
-	u64 previous_packets = flow->packets;
-	unsigned long previous_hit;
 	bool fe_hit;
 	u8 in_vlan_cnt = 0;
 
 	/* cleanup_work owns pending deletes, including published hashes. */
 	if (flow->deleting)
 		return;
-	if (!meta || !meta->route || flush ||
+	if (!meta || (!meta->is_bridge && !meta->route) || flush ||
 	    !rtl_fe_mcast_hw_enabled() || !fe->enabled ||
 	    flow->input->retired || flow->output->retired ||
 	    (meta->pon_gem &&
@@ -1201,9 +1292,7 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 		return;
 	}
 
-	previous_hit = meta->last_hw_hit;
-	rtl_fe_mcast_l3_sync_stats(fe, flow, meta);
-	fe_hit = previous_packets != flow->packets || previous_hit != meta->last_hw_hit;
+	fe_hit = rtl_fe_mcast_l3_sync_stats(fe, flow, meta);
 
 	if (time_after(jiffies, meta->last_hw_hit + FE_MCAST_L3_IDLE_SEC * HZ)) {
 		rtl_fe_delete(fe, flow);
@@ -1226,10 +1315,26 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 
 	key = rtl_mc_make_key(meta->family, meta->proto, meta->src[3], meta->dst[3],
 			      meta->sport, meta->dport);
-	if (!rtl_fe_mcast_l3_resolve_egress(l3, meta->route, meta->in_ifindex,
-					    in_port, meta->dmac, &key, &eg)) {
-		rtl_fe_delete(fe, flow);
-		return;
+	if (meta->is_bridge) {
+		struct net_device *brdev = __dev_get_by_index(&init_net,
+							      meta->out_ifindex);
+
+		if (fe_hit)
+			br_fdb_refresh_offload(in_dev, meta->src_mac, 0, true);
+		if (!rtl_fe_mcast_l3_resolve_l2_bridge(fe, brdev, in_dev,
+						       in_port, meta->src_mac,
+						       meta->dmac, &key, &eg)) {
+			rtl_fe_delete(fe, flow);
+			return;
+		}
+	} else {
+		if (!rtl_fe_mcast_l3_resolve_egress(l3, meta->route,
+						    meta->in_ifindex,
+						    in_port, meta->dmac,
+						    &key, &eg)) {
+			rtl_fe_delete(fe, flow);
+			return;
+		}
 	}
 
 	/* Do not update a live mixed group in place. Detach the old hash
@@ -1240,8 +1345,8 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 			   memcmp(meta->ports, eg.ports, sizeof(meta->ports)) ||
 			   rtl_mc_publish(l3, meta->channel, &eg, fe_hit))) ||
 	    eg.out_dev->ifindex != meta->out_ifindex ||
-	    !ether_addr_equal(eg.smac, meta->smac) ||
-	    eg.mtu != meta->mtu ||
+	    (!meta->is_bridge &&
+	     (!ether_addr_equal(eg.smac, meta->smac) || eg.mtu != meta->mtu)) ||
 	    !rtl_fe_mcast_l3_vlans_equal(eg.vlan, eg.vlan_cnt,
 					 meta->out_vlan, meta->out_vlan_cnt)) {
 		rtl_fe_delete(fe, flow);
@@ -1349,6 +1454,53 @@ static void rtl_fe_mcast_l3_enqueue_pkt(struct rtl_fe_mcast_l3 *l3,
 	}
 	spin_unlock_bh(&l3->pkt_lock);
 	mod_delayed_work(system_wq, &l3->work, 0);
+}
+
+bool rtl_fe_mcast_l3_bridge_candidate(struct rtl_fe *fe, int bridge_ifindex,
+				      int in_ifindex, const u8 *src_mac,
+				      const u8 *dmac,
+				      const struct rtl_mc_key *key,
+				      u32 pon_gem, u64 pon_generation,
+				      u8 pon_tags,
+				      const struct rtl9617c_bridge_tag *pon_tag)
+{
+	struct rtl_fe_mcast_l3 *l3;
+	struct rtl_fe_mcast_l3_pkt pkt = { };
+
+	if (!fe || !rtl_fe_mcast_hw_enabled() || !rtl_fe_is_enabled(fe) ||
+	    !rtl_fe_has_bindings(fe) || !src_mac || !dmac || !key)
+		return false;
+	l3 = READ_ONCE(fe->mcast_l3);
+	if (IS_ERR_OR_NULL(l3) || READ_ONCE(l3->stopping))
+		return false;
+	if (!key->source || key->source >= 0xe0000000U ||
+	    key->group < 0xe0000100U || key->group >= 0xf0000000U ||
+	    !key->dport)
+		return false;
+	if (pon_gem && (pon_tags > 2 || !pon_tag))
+		return false;
+
+	pkt.is_bridge = true;
+	pkt.family = RTNL_FAMILY_IPMR;
+	pkt.proto = IPPROTO_UDP;
+	pkt.sport = key->sport;
+	pkt.dport = key->dport;
+	pkt.in_ifindex = in_ifindex;
+	pkt.out_ifindex = bridge_ifindex;
+	pkt.src[3] = key->source;
+	pkt.dst[3] = key->group;
+	pkt.epoch = atomic_read(&l3->epoch);
+	ether_addr_copy(pkt.src_mac, src_mac);
+	ether_addr_copy(pkt.dmac, dmac);
+	if (pon_gem) {
+		pkt.pon_gem = pon_gem;
+		pkt.pon_generation = pon_generation;
+		pkt.pon_tags = pon_tags;
+		memcpy(pkt.pon_tag, pon_tag, sizeof(pkt.pon_tag));
+	}
+
+	rtl_fe_mcast_l3_enqueue_pkt(l3, &pkt);
+	return true;
 }
 
 static bool rtl_fe_mcast_l3_extract_ports(struct sk_buff *skb,
@@ -1705,6 +1857,8 @@ static int rtl_fe_mcast_l3_show(struct seq_file *s, void *unused)
 				   &s6, meta->sport, &d6, meta->dport,
 				   meta->proto);
 		}
+		if (meta->is_bridge)
+			seq_puts(s, " bridge=1");
 		if (meta->radios)
 			seq_printf(s, " channel=%u wfo_mask=%u sta0=%u sta1=%u",
 				   meta->channel, meta->radios,
@@ -1712,7 +1866,8 @@ static int rtl_fe_mcast_l3_show(struct seq_file *s, void *unused)
 		seq_printf(s, " in=%s out=%s smac=%pM hash=%u counter=%u(%u) mcgid=%u mce=%u pkts=%u bytes=%llu ports=",
 			   indev ? indev->name : "(gone)",
 			   outdev ? outdev->name : "(gone)",
-			   meta->smac, flow->hash_index, flow->counter,
+			   meta->is_bridge ? meta->src_mac : meta->smac,
+			   flow->hash_index, flow->counter,
 			   flow->hw_counted, flow->mcast_mcgid,
 			   flow->mcast_hw_index, flow->packets, flow->bytes);
 		for (i = 0; i < RTL_FE_MCAST_MASK_BYTES; i++)

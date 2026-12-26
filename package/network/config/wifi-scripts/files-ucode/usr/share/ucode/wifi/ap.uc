@@ -174,7 +174,7 @@ function iface_setup(config) {
 	else
 		append('bss', config.ifname);
 
-	if (config.multicast_to_unicast !== false || config.proxy_arp)
+	if (config.bridge && (config.multicast_to_unicast !== false || config.proxy_arp))
 		config.ap_isolate = 1;
 
 	if (config.proxy_arp)

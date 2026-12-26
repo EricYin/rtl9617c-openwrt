@@ -1,0 +1,8 @@
+Subject: [PATCH] bridge: snapshot IPv4 multicast listeners for RTL9617C
+
+--- a/net/bridge/br_multicast.c
++++ b/net/bridge/br_multicast.c
+@@ -36,2 +36,3 @@
+ #include "br_private.h"
++#include "br_rtl9617c_mcast.h"
+ #include "br_private_mcast_eht.h"

@@ -133,6 +133,19 @@ static bool rtl_fe_wifi_client(const struct rtl_fe_port *port)
 #endif
 }
 
+static bool rtl_fe_wifi_port_routed(const struct rtl_fe_port *port)
+{
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	const struct wireless_dev *wdev = port->netdev->ieee80211_ptr;
+
+	return wdev &&
+	       (wdev->iftype == NL80211_IFTYPE_STATION ||
+		(wdev->iftype == NL80211_IFTYPE_AP_VLAN && wdev->use_4addr));
+#else
+	return false;
+#endif
+}
+
 static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 						 struct rtl_fe_port *port,
 						 const u8 *address)
@@ -141,7 +154,7 @@ static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 
 	list_for_each_entry(peer, &fe->wifi_peers, list)
 		if (peer->port == port &&
-		    (rtl_fe_wifi_client(port) ||
+		    (rtl_fe_wifi_port_routed(port) ||
 		     ether_addr_equal(peer->address, address)))
 			return peer;
 	return NULL;
@@ -2755,6 +2768,16 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	if (flow->published)
 		WRITE_ONCE(flow->published, false);
 
+	/* A failed group release retains the reference for cleanup_work.
+	 * Do not recycle the channel until the hardware hash is gone.
+	 */
+	if (flow->mcast_mcgid != RTL_FE_MCAST_NONE) {
+		ret = rtl_fe_mcast_free(fe, flow->mcast_mcgid);
+		if (ret)
+			goto retry;
+		flow->mcast_mcgid = RTL_FE_MCAST_NONE;
+	}
+
 	if (flow->tunnel_owned || flow->l2tp_alt_sport) {
 		ret = rtl_fe_tunnel_teardown(fe, flow);
 		if (ret)
@@ -2808,9 +2831,11 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	return 0;
 
 retry:
+	if (flow->mcast_l3)
+		rtl_fe_mcast_l3_revoke(fe, flow);
 	if (list_empty(&flow->retry))
 		list_add_tail(&flow->retry, &fe->retries);
-	mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	return ret;
 }
 
@@ -2819,9 +2844,10 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 	struct rtl_fe *fe = container_of(to_delayed_work(work), struct rtl_fe,
 					 cleanup_work);
 	struct rtl_fe_flow *flow, *next;
-	int ret, error = 0;
+	int ret, error;
 
 	mutex_lock(&fe->lock);
+	error = rtl_fe_mcast_retry_unbound(fe);
 	list_for_each_entry_safe(flow, next, &fe->retries, retry) {
 		ret = rtl_fe_delete(fe, flow);
 		if (ret)
@@ -3089,7 +3115,7 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 		flow->pol_bound = true;
 		return 0;
 	}
-	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE)
+	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return 0;
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
@@ -3163,7 +3189,7 @@ static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 	unsigned int i;
 
 	if (!fe->te || !rtl_te_audit_is_enabled(fe->te) ||
-	    data->kind == RTL_FE_RULE_BRIDGE)
+	    data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return;
 
 	memset(&t, 0, sizeof(t));
@@ -3407,6 +3433,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	u16 crc16;
 	int ret;
 
+	if (out)
+		*out = NULL;
 	if (port->retired)
 		return -ENODEV;
 	if (!rtl_fe_port_ready(data->input) || !rtl_fe_port_ready(data->output))
@@ -3474,7 +3502,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->hashed = true;
 	list_add_tail(&flow->list, &fe->flows);
 
-	if (data->kind != RTL_FE_RULE_BRIDGE) {
+	if (data->kind != RTL_FE_RULE_BRIDGE && !data->action.bridge) {
 		ret = rtl_fe_smac_get(fe, data->source, &flow->source_mac);
 		if (ret)
 			goto rollback;
@@ -3581,8 +3609,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->mirror_flow = data->action.mirror;
 	flow->deep_queue = !data->action.mcast &&
 			   (data->action.deep_queue || data->action.gem_set);
+	/* Replication selects the radio per MCE member, not per flow. */
 	if (!data->action.vxlan_sport_en &&
-	    (data->input->wifi_id || data->output->wifi_id)) {
+	    (data->input->wifi_id || (data->output->wifi_id && !data->action.mcast))) {
 		data->action.mdata_byte_vld = 1;
 		data->action.mdata_byte = data->output->wifi_id;
 	}
@@ -3648,7 +3677,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		goto rollback;
 	mutex_lock(&fe->age_lock);
 	ret = rtl_fe_age_write_locked(fe, index, 1);
-	if (!ret && (cookie || data->kind == RTL_FE_RULE_BRIDGE) &&
+	if (!ret && (cookie || data->kind == RTL_FE_RULE_BRIDGE ||
+		     data->action.bridge) &&
 	    !flow->counted && fe->slot_flows && fe->age_row_mask) {
 		unsigned int row = index / RTL_FE_AGE_SLOTS;
 		unsigned int bit = index % RTL_FE_AGE_SLOTS;
@@ -3672,8 +3702,16 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	return 0;
 
 rollback:
-	if (rtl_fe_delete(fe, flow))
+	if (rtl_fe_delete(fe, flow)) {
 		fe->error = ret;
+		/* A published L3 multicast hash still needs its replication
+		 * group. The caller attaches it to this pending deletion
+		 * before dropping fe->lock.
+		 */
+		if (out && data->action.mcast && data->kind != RTL_FE_RULE_BRIDGE &&
+		    flow->published)
+			*out = flow;
+	}
 	return ret;
 }
 
@@ -4108,8 +4146,8 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	if (destination)
 		peer->destination = destination;
 	list_for_each_entry(flow, &fe->flows, list) {
-		if (!flow->installed || flow->deleting || flow->output != port ||
-		    (!rtl_fe_wifi_client(port) &&
+		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
+		    (!rtl_fe_wifi_port_routed(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;
 		ret = rtl_fe_age_write(fe, flow->hash_index, 0);
@@ -5249,6 +5287,7 @@ stop_mcast_l3:
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
+	cancel_delayed_work_sync(&fe->cleanup_work);
 	rtl_fe_cls_exit(fe);
 	rtl_fe_napt6_exit(fe);
 	rtl_fe_tunnel_exit(fe);

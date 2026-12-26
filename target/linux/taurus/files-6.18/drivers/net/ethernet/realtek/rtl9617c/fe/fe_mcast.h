@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 #include <net/net_namespace.h>
 
 struct rtl_fe;
@@ -119,6 +120,7 @@ struct rtl_fe_mcast_fib_cfg {
 struct rtl_fe_mcast_member {
 	struct list_head list;
 	int ifindex;
+	unsigned int users;
 	u8 source;
 	bool is_hw;
 };
@@ -130,13 +132,17 @@ struct rtl_fe_mcast_group {
 	u8 addr[ETH_ALEN];
 	u16 vid;
 	u16 mcgid;
-	bool host_member;
+	unsigned int host_users;
 	struct list_head members;
 	u8 ports[RTL_FE_MCAST_MASK_BYTES];
 };
 
 struct rtl_fe_mcast {
+	struct rtl_fe *fe;
+	struct work_struct hw_toggle_work;
 	DECLARE_BITMAP(mcgids, RTL_FE_MCAST_MCGIDS);
+	DECLARE_BITMAP(pending_free, RTL_FE_MCAST_MCGIDS);
+	u16 free_cursor;
 	struct rtl_fe_mcgid mcgid[RTL_FE_MCAST_MCGIDS];
 	struct rtl_fe_mce mce[RTL_FE_MCAST_MCES];
 	struct rtl_fe_fib fib[RTL_FE_MCAST_FIBS];
@@ -152,6 +158,8 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe);
 void rtl_fe_mcast_exit(struct rtl_fe *fe);
 int rtl_fe_mcast_alloc(struct rtl_fe *fe, u16 *mcgid);
 int rtl_fe_mcast_free(struct rtl_fe *fe, u16 mcgid);
+void rtl_fe_mcast_release_unbound(struct rtl_fe *fe, u16 mcgid);
+int rtl_fe_mcast_retry_unbound(struct rtl_fe *fe);
 int rtl_fe_mcast_program(struct rtl_fe *fe, u16 mcgid,
 			 const u8 ports[RTL_FE_MCAST_MASK_BYTES],
 			 const u32 *words);
@@ -177,6 +185,7 @@ int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
 void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr);
 void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev);
 void rtl_fe_mcast_port_unlink(struct rtl_fe *fe, struct net_device *dev);
+void rtl_fe_bridge_mcast_flush(struct rtl_fe *fe);
 void rtl_fe_mcast_debugfs_init(struct rtl_fe *fe);
 
 #endif /* RTL9617C_FE_MCAST_H */

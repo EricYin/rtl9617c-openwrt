@@ -967,6 +967,9 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "devm_mutex_init(lock) failed: %d\n", ret);
 		return ret;
 	}
+	ret = devm_mutex_init(dev, &ni->wifi_radio_lock);
+	if (ret)
+		return ret;
 	ret = devm_mutex_init(dev, &ni->wifi_reset_lock);
 	if (ret) {
 		dev_err(dev, "devm_mutex_init(wifi_reset_lock) failed: %d\n",

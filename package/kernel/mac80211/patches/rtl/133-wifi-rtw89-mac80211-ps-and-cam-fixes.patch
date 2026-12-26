@@ -23,7 +23,7 @@ index 6f56223..4f79132 100644
  	clear_bit(bssid_cam->bssid_cam_idx, cam_info->bssid_cam_map);
  }
 diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
-index 0ed5bee..cfa84bf 100644
+index 7a5cd5e..6d561d1 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac80211.c
 +++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
 @@ -665,13 +665,10 @@ static int __rtw89_ops_sta_remove(struct rtw89_dev *rtwdev,
@@ -42,10 +42,10 @@ index 0ed5bee..cfa84bf 100644
  		rtw89_sta_unset_link(rtwsta, link_id);
  	}
 diff --git a/drivers/net/wireless/realtek/rtw89/wfo.c b/drivers/net/wireless/realtek/rtw89/wfo.c
-index 15941be..22aa84b 100644
+index 62b8007..c1b17a1 100644
 --- a/drivers/net/wireless/realtek/rtw89/wfo.c
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -1764,6 +1764,7 @@ void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -2185,6 +2185,7 @@ void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
  	const struct rtl9617c_wfo_backend_ops *ops;
  	struct rtl9617c_wfo_sta_caps caps;
  	unsigned int macid;
@@ -53,7 +53,7 @@ index 15941be..22aa84b 100644
  
  	if (!wfo || !sta)
  		return;
-@@ -1781,6 +1782,10 @@ void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -2203,6 +2204,10 @@ void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
  	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->sta_assoc)
  		ops->sta_assoc(wfo->wfo_ctx, &caps, associated);
  	mutex_unlock(&wfo->ctrl_mutex);
@@ -65,7 +65,7 @@ index 15941be..22aa84b 100644
  
  void rtw89_wfo_sta_notify(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
 diff --git a/net/mac80211/sta_info.c b/net/mac80211/sta_info.c
-index 6df6d59..c179f70 100644
+index 5b7ce57..fc0b827 100644
 --- a/net/mac80211/sta_info.c
 +++ b/net/mac80211/sta_info.c
 @@ -2100,8 +2100,19 @@ ieee80211_sta_ps_get_frames(struct sta_info *sta, int n_frames, u8 ignored_acs,

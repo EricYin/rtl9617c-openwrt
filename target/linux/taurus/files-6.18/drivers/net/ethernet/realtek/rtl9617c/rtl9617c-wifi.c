@@ -243,7 +243,9 @@ static bool wifi_iftype_supported(const struct net_device *netdev)
 {
 	return netdev->ieee80211_ptr &&
 	       (netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
-		netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION);
+		netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION ||
+		(netdev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP_VLAN &&
+		 netdev->ieee80211_ptr->use_4addr));
 }
 
 static int wifi_event(struct notifier_block *notifier, unsigned long event,

@@ -4,9 +4,11 @@
 
 #include <linux/device.h>
 #include <linux/netdevice.h>
+#include <linux/rtl9617c-mcast.h>
 
 #define RTL9617C_WIFI_EPP_SHIFT		15
 #define RTL9617C_WIFI_EPP_BYTES		(1U << RTL9617C_WIFI_EPP_SHIFT)
+#define RTL9617C_WIFI_HAS_MCAST 2
 #define RTL9617C_WIFI_HAS_DMA_RESET	1
 
 struct rtl9617c_ni_dma_reset_ops {
